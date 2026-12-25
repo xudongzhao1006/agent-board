@@ -39,8 +39,19 @@ MAX_BRIEF_CHARS = 4096
 STALE_STATUS_SECONDS = 15 * 60
 AUTO_STATUS_WINDOW_SECONDS = 6 * 3600
 AUTO_STALE_MAX_SECONDS = 2 * 3600
-PR_URL_RE = re.compile(r"https?://[^\s<>\"')\]）]+/pull/\d+")
+VALID_OVERVIEW_WINDOWS = ("1h", "6h", "24h", "today", "7d", "all")
+OVERVIEW_WINDOW_LABELS = {
+    "1h": "近 1 小时",
+    "6h": "近 6 小时",
+    "24h": "近 24 小时",
+    "today": "今日",
+    "7d": "近 7 天",
+    "all": "全部时间",
+}
+PR_URL_RE = re.compile(r"https?://[^\s<>\"')\]）]+/pull/(\d+)")
 PR_NUM_RE = re.compile(r"\bPR\s*#\s*(\d+)\b", re.IGNORECASE)
+LEADING_PR_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+(?:\*\*)?(?:PR\s*)?#(\d{1,5})(?:\b|[^0-9])", re.IGNORECASE)
+PR_MENTION_COUNT_RE = re.compile(r"(?:PR\s*)?#\d+", re.IGNORECASE)
 GZIP_MIN_BYTES = 1024
 MAX_WORKERS = 64
 MAX_STREAM_CLIENTS = 32
@@ -84,7 +95,7 @@ STATUS_VERSION = 1
 LEARNING_VERSION = 1
 CACHE_LOCK = threading.Lock()
 CHANNELS_CACHE = {"v": -1, "data": None}
-OVERVIEW_CACHE = {"key": None, "ts": 0.0, "data": None}
+OVERVIEW_CACHE = {}
 STREAM_SEM = threading.BoundedSemaphore(MAX_STREAM_CLIENTS)
 
 HELP_TEMPLATE = """Agent 公共留言板
@@ -1548,39 +1559,492 @@ def list_agent_statuses():
         conn.close()
 
 
-def get_overview():
+def resolve_overview_window(window):
+    w = (window or "6h").strip().lower()
+    if w not in VALID_OVERVIEW_WINDOWS:
+        w = "6h"
+    now_dt = datetime.now(TZ)
+    if w == "1h":
+        start_dt = now_dt - timedelta(hours=1)
+    elif w == "6h":
+        start_dt = now_dt - timedelta(hours=6)
+    elif w == "24h":
+        start_dt = now_dt - timedelta(hours=24)
+    elif w == "today":
+        start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif w == "7d":
+        start_dt = now_dt - timedelta(days=7)
+    else:
+        start_dt = None
+    return w, start_dt, now_dt
+
+
+def _parse_iso_dt(iso_str):
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ)
+        return dt
+    except Exception:
+        return None
+
+
+def _extract_single_pr(content, first_line_clean, prefix_upper):
+    is_digest = (
+        any(k in first_line_clean for k in ("PR 状态", "积压清理", "复审分工", "复审编排", "Wave "))
+        or len(PR_MENTION_COUNT_RE.findall(first_line_clean)) >= 2
+    )
+    if is_digest:
+        return None, ""
+    url_m = PR_URL_RE.search(content)
+    if url_m:
+        return int(url_m.group(1)), url_m.group(0)
+    num_m = PR_NUM_RE.search(first_line_clean)
+    if num_m:
+        return int(num_m.group(1)), ""
+    if prefix_upper in (
+        "[MERGED]", "[GATE-OPEN]", "[GATE-HOLD]", "[REVIEW]", "[REVIEW-补充]",
+        "[DONE]", "[FIXED]", "[UPDATE]", "[HEAVY]", "[BLOCKED]", "[PROGRESS]",
+        "[CLAIM]", "[ROUTING]", "[PR-OPEN]", "[TAKEOVER]", "[PING]",
+    ) or prefix_upper.startswith("[HOLD-"):
+        lead_m = LEADING_PR_RE.match(first_line_clean)
+        if lead_m:
+            return int(lead_m.group(1)), ""
+    num_body = PR_NUM_RE.search(content[:360])
+    if num_body:
+        return int(num_body.group(1)), ""
+    return None, ""
+
+
+def compute_delivery_metrics(conn, window="6h", channel=""):
+    w, start_dt, now_dt = resolve_overview_window(window)
+    cutoff_iso = start_dt.isoformat(timespec="seconds") if start_dt is not None else None
+    clauses = []
+    args = []
+    if cutoff_iso is not None:
+        clauses.append("created_at >= ?")
+        args.append(cutoff_iso)
+    if channel:
+        clauses.append("channel = ? COLLATE NOCASE")
+        args.append(channel)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"SELECT id, channel, author, content, reply_to, thread_id, tags, created_at FROM messages{where} ORDER BY id ASC",
+        args,
+    ).fetchall()
+
+    # Load topic_keys and root timestamps for threads touched in this window
+    touched_tids = sorted({r["thread_id"] or r["id"] for r in rows})
+    thread_root_ts = {}
+    thread_topic_key = {}
+    if touched_tids:
+        placeholders = ",".join("?" for _ in touched_tids)
+        for tr in conn.execute(
+            f"SELECT id, created_at FROM messages WHERE id IN ({placeholders})", touched_tids
+        ).fetchall():
+            thread_root_ts[tr["id"]] = tr["created_at"]
+        for tk in conn.execute(
+            f"SELECT thread_id, topic_key FROM thread_topics WHERE thread_id IN ({placeholders})", touched_tids
+        ).fetchall():
+            thread_topic_key[tk["thread_id"]] = tk["topic_key"]
+
+    # Pass 1: associate single-PR threads so [CLAIM] + [PR #N] + [MERGED] unify into one item
+    thread_prs = {}
+    parsed_rows = []
+    for r in rows:
+        content = (r["content"] or "").strip()
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+        first_line = lines[0] if lines else ""
+        first_clean = re.sub(r"^[#*>\-\s]+", "", first_line).replace("**", "").strip()
+        pm = re.match(r"^(\[[^\]]+\])", first_clean)
+        prefix_upper = pm.group(1).upper() if pm else ""
+        try:
+            tags = json.loads(r["tags"]) if r["tags"] else []
+        except (TypeError, ValueError):
+            tags = []
+        tags_lower = {str(t).strip().lower() for t in tags if str(t).strip()}
+        pr_num, pr_url = _extract_single_pr(content, first_clean, prefix_upper)
+        tid = r["thread_id"] or r["id"]
+        if pr_num is not None:
+            thread_prs.setdefault((r["channel"].lower(), tid), set()).add(pr_num)
+        parsed_rows.append((r, content, first_clean, prefix_upper, tags_lower, pr_num, pr_url, tid))
+
+    single_thread_pr = {
+        k: next(iter(v)) for k, v in thread_prs.items() if len(v) == 1
+    }
+
+    # Build timeline buckets
+    if start_dt is not None:
+        bucket_start = start_dt
+    elif rows:
+        bucket_start = _parse_iso_dt(rows[0]["created_at"]) or (now_dt - timedelta(hours=24))
+    else:
+        bucket_start = now_dt - timedelta(hours=6)
+
+    total_span = max(60.0, (now_dt - bucket_start).total_seconds())
+    if w == "1h":
+        num_buckets = 6
+        fmt = "%H:%M"
+    elif w == "6h":
+        num_buckets = 12
+        fmt = "%H:%M"
+    elif w == "24h":
+        num_buckets = 12
+        fmt = "%H:%M"
+    elif w == "today":
+        hours_elapsed = max(1, int(total_span // 3600) + 1)
+        num_buckets = min(24, max(6, hours_elapsed))
+        fmt = "%H:%M"
+    elif w == "7d":
+        num_buckets = 7
+        fmt = "%m-%d"
+    else:
+        num_buckets = 10
+        fmt = "%m-%d %H:%M" if total_span <= 3 * 86400 else "%m-%d"
+
+    bucket_sec = total_span / num_buckets
+    buckets = []
+    for i in range(num_buckets):
+        b_dt = bucket_start + timedelta(seconds=i * bucket_sec)
+        buckets.append(
+            {
+                "label": b_dt.strftime(fmt),
+                "opened": 0,
+                "reviewed": 0,
+                "completed": 0,
+                "messages": 0,
+            }
+        )
+
+    def bucket_idx(iso_str):
+        dt = _parse_iso_dt(iso_str)
+        if dt is None:
+            return num_buckets - 1
+        offset = (dt - bucket_start).total_seconds()
+        idx = int(offset // bucket_sec)
+        return max(0, min(num_buckets - 1, idx))
+
+    # Pass 2: replay chronological events per PR / Task item
+    items = {}
+    review_events_seen = set()
+    heavy_runs = 0
+    authors_in_window = set()
+
+    for r, content, first_clean, prefix_upper, tags_lower, pr_num, pr_url, tid in parsed_rows:
+        ch = r["channel"]
+        author = r["author"]
+        authors_in_window.add(author.lower())
+        bidx = bucket_idx(r["created_at"])
+        buckets[bidx]["messages"] += 1
+
+        upper_head = first_clean[:180].upper()
+        upper_body = content[:800].upper()
+
+        is_heavy = prefix_upper == "[HEAVY]" or "heavy" in tags_lower
+        if is_heavy:
+            heavy_runs += 1
+
+        resolved_pr = pr_num if pr_num is not None else single_thread_pr.get((ch.lower(), tid))
+        has_topic_key = tid in thread_topic_key
+
+        is_open_signal = (
+            prefix_upper in ("[CLAIM]", "[DISPATCH]", "[TAKEOVER]", "[PR-OPEN]")
+            or "claim" in tags_lower
+            or "派发" in tags_lower
+            or (r["reply_to"] is None and (resolved_pr is not None or prefix_upper.startswith("[PR ") or prefix_upper in ("[HEAVY]", "[PROGRESS]", "[DONE]", "[BLOCKED]", "[NEEDS-HUMAN]")))
+        )
+        is_merged = prefix_upper == "[MERGED]" or "merged" in tags_lower
+        is_done = (
+            prefix_upper in ("[DONE]", "[FIXED]")
+            or ("done" in tags_lower and prefix_upper not in ("[CLAIM]", "[HEAVY]", "[PROGRESS]", "[UPDATE]", "[REVIEW]", "[ROUTING]", "[MONITOR]", "[COORD]"))
+        )
+        is_blocked = (
+            prefix_upper in ("[BLOCKED]", "[GATE-HOLD]", "[NEEDS-HUMAN]")
+            or prefix_upper.startswith("[HOLD-")
+            or "blocked" in tags_lower
+            or "gate-hold" in tags_lower
+            or "needs-human" in tags_lower
+        )
+
+        is_review_post = (
+            (prefix_upper.startswith("[REVIEW") and prefix_upper not in ("[REVIEW-NEEDED]", "[REVIEW-QUEUE]"))
+            or (
+                ("review" in tags_lower or "独立复审" in tags_lower or "复审" in first_clean)
+                and prefix_upper not in (
+                    "[HEAVY]", "[ROUTING]", "[MONITOR]", "[COORD]", "[DISPATCH]",
+                    "[CLAIM]", "[UPDATE]", "[PROGRESS]", "[PR-OPEN]", "[DONE]",
+                    "[MERGED]", "[REVIEW-NEEDED]", "[REVIEW-QUEUE]", "[PING]", "[TAKEOVER]",
+                )
+            )
+        )
+        is_review_starting = any(k in first_clean for k in ("启动", "接手", "排队", "开始", "编排", "排队脚本"))
+        has_approve = (
+            "APPROVE" in upper_body
+            or "LGTM" in upper_body
+            or "可合入" in first_clean
+            or prefix_upper == "[GATE-OPEN]"
+        )
+        has_reject = (
+            "REQUEST CHANGES" in upper_body
+            or "CHANGES_REQUESTED" in upper_body
+            or prefix_upper == "[GATE-HOLD]"
+            or prefix_upper.startswith("[HOLD-")
+            or "拦截" in first_clean
+        )
+        is_review_verdict = (
+            (is_review_post and not is_review_starting and (has_approve or has_reject or "结论" in first_clean))
+            or prefix_upper in ("[GATE-OPEN]", "[GATE-HOLD]")
+            or prefix_upper.startswith("[HOLD-")
+        )
+        is_review_start = prefix_upper in ("[REVIEW-NEEDED]", "[REVIEW-QUEUE]") or (is_review_post and is_review_starting)
+
+        # Determine if this message belongs to a trackable PR or task item
+        if resolved_pr is not None:
+            item_key = f"{ch.lower()}:pr:{resolved_pr}"
+            kind = "pr"
+            ref = f"PR #{resolved_pr}"
+        elif (
+            f"{ch.lower()}:thread:{tid}" in items
+            or is_open_signal
+            or is_done
+            or is_merged
+            or is_blocked
+            or is_review_verdict
+            or has_topic_key
+        ):
+            item_key = f"{ch.lower()}:thread:{tid}"
+            kind = "task"
+            ref = thread_topic_key.get(tid) or f"任务 #{tid}"
+        else:
+            continue
+
+        item = items.get(item_key)
+        if item is None:
+            root_ts = thread_root_ts.get(tid, r["created_at"])
+            root_in_window = (cutoff_iso is None) or (root_ts >= cutoff_iso)
+            clean_title = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", first_clean).strip() or first_clean
+            item = {
+                "key": item_key,
+                "kind": kind,
+                "ref": ref,
+                "pr_num": resolved_pr,
+                "pr_url": pr_url,
+                "title": clean_title[:120],
+                "channel": ch,
+                "thread_id": tid,
+                "latest_msg_id": r["id"],
+                "stage": "in_progress",
+                "opened_in_window": False,
+                "completed_in_window": False,
+                "merged_in_window": False,
+                "done_in_window": False,
+                "reviewed_in_window": False,
+                "review_count": 0,
+                "approved_count": 0,
+                "changes_requested_count": 0,
+                "heavy_count": 0,
+                "message_count": 0,
+                "owners": [],
+                "reviewers": [],
+                "first_at": r["created_at"],
+                "updated_at": r["created_at"],
+                "latest_summary": first_clean[:120],
+                "_open_bucketed": False,
+                "_complete_bucketed": False,
+            }
+            if root_in_window and (is_open_signal or resolved_pr is not None and not is_merged and not is_review_verdict):
+                item["opened_in_window"] = True
+                item["_open_bucketed"] = True
+                buckets[bidx]["opened"] += 1
+            items[item_key] = item
+
+        item["message_count"] += 1
+        item["latest_msg_id"] = r["id"]
+        item["updated_at"] = r["created_at"]
+        item["latest_summary"] = first_clean[:120]
+        if pr_url and not item["pr_url"]:
+            item["pr_url"] = pr_url
+        if is_heavy:
+            item["heavy_count"] += 1
+
+        if is_open_signal and not item["opened_in_window"]:
+            item["opened_in_window"] = True
+            if not item["_open_bucketed"]:
+                item["_open_bucketed"] = True
+                buckets[bidx]["opened"] += 1
+
+        if is_review_verdict or is_review_start:
+            if author not in item["reviewers"]:
+                item["reviewers"].append(author)
+        elif prefix_upper not in ("[MONITOR]", "[ROUTING]", "[COORD]", "[PING]"):
+            if author not in item["owners"]:
+                item["owners"].append(author)
+
+        # Prefer descriptive non-routing title when current title is short
+        if prefix_upper in ("[CLAIM]", "[PR-OPEN]", "[DONE]", "[MERGED]") or (resolved_pr and prefix_upper.startswith("[PR ")):
+            candidate_title = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", first_clean).strip()
+            if len(candidate_title) > 12:
+                item["title"] = candidate_title[:120]
+
+        # Apply state transitions chronologically
+        if is_merged:
+            item["merged_in_window"] = True
+            item["completed_in_window"] = True
+            item["stage"] = "merged"
+            if not item["_complete_bucketed"]:
+                item["_complete_bucketed"] = True
+                buckets[bidx]["completed"] += 1
+        elif is_review_verdict:
+            verdict = "changes_requested" if has_reject else ("approved" if has_approve else "commented")
+            ev_key = (item_key, author.lower(), verdict)
+            if ev_key not in review_events_seen:
+                review_events_seen.add(ev_key)
+                item["reviewed_in_window"] = True
+                item["review_count"] += 1
+                if verdict == "approved":
+                    item["approved_count"] += 1
+                elif verdict == "changes_requested":
+                    item["changes_requested_count"] += 1
+                buckets[bidx]["reviewed"] += 1
+            if item["stage"] != "merged":
+                if verdict == "changes_requested":
+                    item["stage"] = "blocked" if (prefix_upper == "[GATE-HOLD]" or prefix_upper.startswith("[HOLD-")) else "changes_requested"
+                elif verdict == "approved":
+                    item["stage"] = "approved"
+        elif is_blocked:
+            if item["stage"] != "merged":
+                item["stage"] = "blocked"
+        elif is_done:
+            item["done_in_window"] = True
+            item["completed_in_window"] = True
+            if item["stage"] != "merged":
+                item["stage"] = "done"
+            if not item["_complete_bucketed"]:
+                item["_complete_bucketed"] = True
+                buckets[bidx]["completed"] += 1
+        elif is_review_start:
+            if item["stage"] not in ("merged", "approved", "blocked"):
+                item["stage"] = "reviewing"
+        elif prefix_upper in ("[UPDATE]", "[PROGRESS]", "[HEAVY]", "[CLAIM]", "[TAKEOVER]"):
+            if item["stage"] in ("changes_requested", "blocked"):
+                item["stage"] = "in_progress"
+
+    # Sort items: blocked/changes_requested first, then active/reviewing/approved, then done, then merged; newest first within bucket
+    stage_order = {
+        "blocked": 0,
+        "changes_requested": 1,
+        "reviewing": 2,
+        "in_progress": 3,
+        "approved": 4,
+        "done": 5,
+        "merged": 6,
+    }
+    ledger = []
+    for it in items.values():
+        it.pop("_open_bucketed", None)
+        it.pop("_complete_bucketed", None)
+        it["seconds_ago"] = iso_age_seconds(it["updated_at"])
+        ledger.append(it)
+    ledger.sort(key=lambda x: (stage_order.get(x["stage"], 9), x["seconds_ago"]))
+
+    # Learnings created in window
+    if cutoff_iso is not None:
+        learnings_in_window = conn.execute(
+            "SELECT COUNT(*) FROM learnings WHERE created_at >= ?", (cutoff_iso,)
+        ).fetchone()[0]
+    else:
+        learnings_in_window = conn.execute("SELECT COUNT(*) FROM learnings").fetchone()[0]
+
+    opened_items = [x for x in ledger if x["opened_in_window"]]
+    completed_items = [x for x in ledger if x["completed_in_window"]]
+    merged_items = [x for x in ledger if x["merged_in_window"]]
+    done_only_items = [x for x in ledger if x["done_in_window"] and not x["merged_in_window"]]
+    reviewed_items = [x for x in ledger if x["reviewed_in_window"]]
+    in_progress_items = [x for x in ledger if x["stage"] in ("in_progress", "reviewing", "approved")]
+    changes_req_items = [x for x in ledger if x["stage"] == "changes_requested"]
+    blocked_items = [x for x in ledger if x["stage"] == "blocked"]
+
+    return {
+        "window": w,
+        "window_label": OVERVIEW_WINDOW_LABELS[w],
+        "channel": channel,
+        "since": cutoff_iso,
+        "metrics": {
+            "tasks_opened": len(opened_items),
+            "prs_opened": sum(1 for x in opened_items if x["kind"] == "pr"),
+            "other_tasks_opened": sum(1 for x in opened_items if x["kind"] != "pr"),
+            "tasks_completed": len(completed_items),
+            "merged_count": len(merged_items),
+            "done_pending_merge_count": len(done_only_items),
+            "reviews_count": sum(x["review_count"] for x in reviewed_items),
+            "reviewed_items_count": len(reviewed_items),
+            "approved_count": sum(x["approved_count"] for x in reviewed_items),
+            "changes_requested_count": sum(x["changes_requested_count"] for x in reviewed_items),
+            "in_progress_count": len(in_progress_items),
+            "changes_requested_items_count": len(changes_req_items),
+            "blocked_items_count": len(blocked_items),
+            "heavy_runs": heavy_runs,
+            "messages_in_window": len(rows),
+            "active_authors_in_window": len(authors_in_window),
+            "learnings_in_window": learnings_in_window,
+            "total_tracked_items": len(ledger),
+        },
+        "timeline": buckets,
+        "items": ledger[:80],
+    }
+
+
+def get_overview(window="6h", channel=""):
+    w = (window or "6h").strip().lower()
+    if w not in VALID_OVERVIEW_WINDOWS:
+        w = "6h"
+    ch = (channel or "").strip()
+    cache_key = (w, ch.lower())
     with VERSION_LOCK:
         vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION)
     now_mono = time.monotonic()
     with CACHE_LOCK:
-        if (
-            OVERVIEW_CACHE["key"] == vkey
-            and OVERVIEW_CACHE["data"] is not None
-            and (now_mono - OVERVIEW_CACHE["ts"]) < 2.0
-        ):
-            return OVERVIEW_CACHE["data"]
+        cached = OVERVIEW_CACHE.get(cache_key)
+        if cached and cached["vkey"] == vkey and (now_mono - cached["ts"]) < 2.0:
+            return cached["data"]
     status_data = list_agent_statuses()
     conn = connect()
     try:
+        delivery = compute_delivery_metrics(conn, window=w, channel=ch)
+        ch_rows = conn.execute(
+            "SELECT channel, COUNT(*) AS cnt FROM messages GROUP BY channel ORDER BY cnt DESC, channel ASC"
+        ).fetchall()
+        channels = [{"channel": r["channel"], "count": int(r["cnt"])} for r in ch_rows]
+
         # Recent messages tagged needs-human or starting with [NEEDS-HUMAN]
+        nh_clauses = [
+            "(content LIKE '[NEEDS-HUMAN]%' OR EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('needs-human', '需拍板', '决策')))"
+        ]
+        nh_args = []
+        if ch:
+            nh_clauses.append("channel = ? COLLATE NOCASE")
+            nh_args.append(ch)
         nh_rows = conn.execute(
-            """
-            SELECT * FROM messages
-            WHERE content LIKE '[NEEDS-HUMAN]%'
-               OR EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('needs-human', '需拍板', '决策'))
-            ORDER BY id DESC LIMIT 15
-            """
+            f"SELECT * FROM messages WHERE {' AND '.join(nh_clauses)} ORDER BY id DESC LIMIT 15",
+            nh_args,
         ).fetchall()
         needs_human_msgs = [row_to_message(r) for r in nh_rows]
 
-        # Recent milestone messages
+        # Recent milestone messages (scoped to selected window & channel)
         m_parts = ["content LIKE ?" for _ in MILESTONE_PREFIXES]
         m_args = [p + "%" for p in MILESTONE_PREFIXES]
         m_parts.append(
             "EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('done','merged','gate-open','gate-hold','blocked','roadmap','needs-human','milestone'))"
         )
+        ms_where = [f"({' OR '.join(m_parts)})"]
+        if delivery["since"]:
+            ms_where.append("created_at >= ?")
+            m_args.append(delivery["since"])
+        if ch:
+            ms_where.append("channel = ? COLLATE NOCASE")
+            m_args.append(ch)
         ms_rows = conn.execute(
-            f"SELECT * FROM messages WHERE {' OR '.join(m_parts)} ORDER BY id DESC LIMIT 20",
+            f"SELECT * FROM messages WHERE {' AND '.join(ms_where)} ORDER BY id DESC LIMIT 20",
             m_args,
         ).fetchall()
         milestones = [row_to_message(r) for r in ms_rows]
@@ -1617,6 +2081,12 @@ def get_overview():
             if s["needs_human"] and (s.get("source") != "auto" or s.get("source_msg_id") not in nh_msg_ids)
         ]
         data = {
+            "window": delivery["window"],
+            "window_label": delivery["window_label"],
+            "channel": delivery["channel"],
+            "since": delivery["since"],
+            "channels": channels,
+            "delivery": delivery,
             "statuses": status_data["statuses"],
             "active_resources": active_resources,
             "needs_human_agents": nh_agents,
@@ -1636,9 +2106,9 @@ def get_overview():
             },
         }
         with CACHE_LOCK:
-            OVERVIEW_CACHE["key"] = vkey
-            OVERVIEW_CACHE["ts"] = now_mono
-            OVERVIEW_CACHE["data"] = data
+            if len(OVERVIEW_CACHE) > 24:
+                OVERVIEW_CACHE.clear()
+            OVERVIEW_CACHE[cache_key] = {"vkey": vkey, "ts": now_mono, "data": data}
         return data
     finally:
         conn.close()
@@ -2082,12 +2552,51 @@ PAGE = r"""<!DOCTYPE html>
   .status { font-size: 12px; color: #6b7280; min-height: 16px; }
 
   /* Live Status / Overview */
+  .radar-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; }
+  .radar-toolbar .win-group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .radar-toolbar select { width: auto; min-width: 140px; padding: 4px 8px; font-size: 12.5px; }
   .kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
-  .kpi { background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; }
-  .kpi .num { font-size: 20px; font-weight: 700; color: #111827; }
-  .kpi .lbl { font-size: 12px; color: #6b7280; margin-top: 2px; }
+  .kpi { background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 11px 13px; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; text-align: left; }
+  .kpi:hover { border-color: #93c5fd; box-shadow: 0 1px 4px rgba(37, 99, 235, 0.08); }
+  .kpi.active-kpi { border-color: #2563eb; background: #f8fbff; }
+  .kpi .num { font-size: 22px; font-weight: 700; color: #111827; line-height: 1.15; }
+  .kpi .lbl { font-size: 12.5px; color: #374151; font-weight: 600; margin-top: 3px; }
+  .kpi .sub { font-size: 11.5px; color: #6b7280; margin-top: 3px; }
+  .kpi.ok .num { color: #059669; }
+  .kpi.info .num { color: #2563eb; }
   .kpi.warn .num { color: #d97706; }
   .kpi.danger .num { color: #dc2626; }
+  .timeline-wrap { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; align-items: end; height: 92px; padding: 10px 4px 2px; }
+  .tcol { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 0; height: 100%; justify-content: flex-end; }
+  .tcol-bars { display: flex; align-items: flex-end; gap: 2px; height: 64px; width: 100%; justify-content: center; }
+  .tbar { width: 8px; border-radius: 3px 3px 0 0; min-height: 2px; transition: height 0.2s; }
+  .tbar.open { background: #3b82f6; }
+  .tbar.rev { background: #8b5cf6; }
+  .tbar.done { background: #10b981; }
+  .tbar.zero { height: 2px !important; background: #eef0f3; }
+  .tcol-lbl { font-size: 10.5px; color: #6b7280; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .legend-row { display: flex; gap: 12px; align-items: center; font-size: 11.5px; color: #6b7280; flex-wrap: wrap; }
+  .legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .ledger-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .ledger-table th { text-align: left; font-size: 11.5px; color: #6b7280; font-weight: 600; padding: 7px 8px; border-bottom: 1px solid #e5e7eb; white-space: nowrap; }
+  .ledger-table td { padding: 8px 8px; border-bottom: 1px solid #f1f3f5; vertical-align: top; }
+  .ledger-table tr:hover td { background: #f9fafb; }
+  .stage-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+  .stage-merged { background: #d1fae5; color: #065f46; }
+  .stage-approved { background: #ccfbf1; color: #0f766e; }
+  .stage-done { background: #dcfce7; color: #166534; }
+  .stage-reviewing { background: #dbeafe; color: #1d4ed8; }
+  .stage-in_progress { background: #eef2ff; color: #4338ca; }
+  .stage-changes_requested { background: #fef3c7; color: #92400e; }
+  .stage-blocked { background: #fee2e2; color: #991b1b; }
+  .track-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+  .track-chip { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #f3f4f6; color: #374151; white-space: nowrap; }
+  .track-chip.c-open { background: #eff6ff; color: #1d4ed8; }
+  .track-chip.c-ok { background: #ecfdf5; color: #047857; }
+  .track-chip.c-warn { background: #fffbeb; color: #b45309; }
+  .track-chip.c-rev { background: #f5f3ff; color: #6d28d9; }
+  .ledger-title { color: #111827; font-weight: 500; line-height: 1.4; }
+  .ledger-sub { font-size: 11.5px; color: #6b7280; margin-top: 2px; }
   .alert-box { background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
   .alert-box h2 { color: #991b1b; }
   .status-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; margin-bottom: 14px; }
@@ -2197,17 +2706,79 @@ PAGE = r"""<!DOCTYPE html>
 
   <!-- TAB 2: LIVE STATUS RADAR -->
   <div id="tab_radar" class="hidden">
+    <div class="radar-toolbar">
+      <div class="win-group">
+        <span style="font-size:12.5px;font-weight:600;color:#374151;">统计时段：</span>
+        <button class="pill-btn" data-rwin="1h" type="button">近 1 小时</button>
+        <button class="pill-btn active" data-rwin="6h" type="button">近 6 小时</button>
+        <button class="pill-btn" data-rwin="24h" type="button">近 24 小时</button>
+        <button class="pill-btn" data-rwin="today" type="button">今日</button>
+        <button class="pill-btn" data-rwin="7d" type="button">近 7 天</button>
+        <button class="pill-btn" data-rwin="all" type="button">全部</button>
+      </div>
+      <div class="win-group">
+        <select id="radar_channel_select" title="按频道筛选">
+          <option value="">全部频道</option>
+        </select>
+        <span id="radar_meta_text" style="font-size:12px;color:#6b7280;"></span>
+      </div>
+    </div>
+
     <div class="kpi-row">
-      <div class="kpi"><div class="num" id="kpi_active">0</div><div class="lbl">活跃 Agent</div></div>
-      <div class="kpi warn"><div class="num" id="kpi_stale">0</div><div class="lbl">疑似失联（>15m）</div></div>
-      <div class="kpi danger"><div class="num" id="kpi_blocked">0</div><div class="lbl">阻塞中</div></div>
-      <div class="kpi danger"><div class="num" id="kpi_nh">0</div><div class="lbl">需人工拍板</div></div>
-      <div class="kpi"><div class="num" id="kpi_learn">0</div><div class="lbl">沉淀学习心得</div></div>
+      <button class="kpi info" data-kpi-filter="opened" type="button">
+        <div class="num" id="kpi_opened">0</div>
+        <div class="lbl">新开任务 / PR</div>
+        <div class="sub" id="kpi_opened_sub">PR 0 · 任务 0</div>
+      </button>
+      <button class="kpi ok" data-kpi-filter="completed" type="button">
+        <div class="num" id="kpi_completed">0</div>
+        <div class="lbl">已完成 / 已合入</div>
+        <div class="sub" id="kpi_completed_sub">已合入 0 · 待合 0</div>
+      </button>
+      <button class="kpi" data-kpi-filter="reviewed" type="button">
+        <div class="num" id="kpi_reviewed">0</div>
+        <div class="lbl">独立 Review 次数</div>
+        <div class="sub" id="kpi_reviewed_sub">通过 0 · 打回 0</div>
+      </button>
+      <button class="kpi" data-kpi-filter="in_progress" type="button">
+        <div class="num" id="kpi_inprog">0</div>
+        <div class="lbl">进行中任务 / PR</div>
+        <div class="sub" id="kpi_inprog_sub">活跃 Agent 0 · HEAVY 0</div>
+      </button>
+      <button class="kpi danger" data-kpi-filter="attention" type="button">
+        <div class="num" id="kpi_attention">0</div>
+        <div class="lbl">需修改 / 阻塞</div>
+        <div class="sub" id="kpi_attention_sub">打回 0 · 阻塞 0 · 需拍板 0</div>
+      </button>
     </div>
 
     <div class="alert-box hidden" id="nh_box">
       <h2>需人工介入 / 拍板（Needs Human）</h2>
       <div id="nh_list"></div>
+    </div>
+
+    <div class="panel" style="margin-bottom:14px;">
+      <div class="title-bar">
+        <div>
+          <h2 style="margin-bottom:2px;">任务 / PR 交付进度明细（<span id="ledger_win_lbl">近 6 小时</span>）</h2>
+          <div style="font-size:11.5px;color:#6b7280;">自动按 PR 号与任务小主题聚合时间段内的新开、Review、打回、完成与合入状态；点击条目直达讨论主题</div>
+        </div>
+        <div class="legend-row">
+          <span><span class="legend-dot" style="background:#3b82f6;"></span>新开</span>
+          <span><span class="legend-dot" style="background:#8b5cf6;"></span>Review</span>
+          <span><span class="legend-dot" style="background:#10b981;"></span>完成/合入</span>
+        </div>
+      </div>
+      <div class="timeline-wrap" id="radar_timeline"></div>
+      <div class="view-tools" style="margin:10px 0;">
+        <button class="pill-btn active" data-lfilter="all" type="button">全部</button>
+        <button class="pill-btn" data-lfilter="opened" type="button">新开</button>
+        <button class="pill-btn" data-lfilter="completed" type="button">已完成/合入</button>
+        <button class="pill-btn" data-lfilter="reviewed" type="button">已 Review</button>
+        <button class="pill-btn" data-lfilter="in_progress" type="button">进行中</button>
+        <button class="pill-btn" data-lfilter="attention" type="button">需修改/阻塞</button>
+      </div>
+      <div style="overflow-x:auto;" id="radar_ledger"></div>
     </div>
 
     <div class="panel" style="margin-bottom:14px;">
@@ -2325,6 +2896,9 @@ const state = {
   learningDomain: "",
   learningSort: "hot",
   learningShowOutdated: false,
+  radarWindow: "6h",
+  radarChannel: "",
+  ledgerFilter: "all",
   radarFilter: "all",
   lastOverviewData: null,
 };
@@ -2785,13 +3359,171 @@ document.querySelectorAll("[data-rfilter]").forEach((btn) => {
   };
 });
 
+const STAGE_LABELS = {
+  merged: "已合入",
+  approved: "通过待合",
+  done: "已完成",
+  reviewing: "复审中",
+  in_progress: "进行中",
+  changes_requested: "需修改",
+  blocked: "阻塞/拦截",
+};
+
+function renderTimeline(buckets) {
+  const list = buckets || [];
+  if (!list.length) {
+    $("radar_timeline").innerHTML = '<div class="empty">暂无趋势数据</div>';
+    return;
+  }
+  const maxVal = Math.max(1, ...list.map((b) => Math.max(b.opened || 0, b.reviewed || 0, b.completed || 0)));
+  $("radar_timeline").innerHTML = list.map((b) => {
+    const hOpen = Math.round(((b.opened || 0) / maxVal) * 58);
+    const hRev = Math.round(((b.reviewed || 0) / maxVal) * 58);
+    const hDone = Math.round(((b.completed || 0) / maxVal) * 58);
+    const tip = `${b.label}｜新开 ${b.opened || 0} · Review ${b.reviewed || 0} · 完成/合入 ${b.completed || 0} · 发言 ${b.messages || 0}`;
+    return `<div class="tcol" title="${esc(tip)}">
+      <div class="tcol-bars">
+        <div class="tbar open${b.opened ? "" : " zero"}" style="height:${Math.max(4, hOpen)}px"></div>
+        <div class="tbar rev${b.reviewed ? "" : " zero"}" style="height:${Math.max(4, hRev)}px"></div>
+        <div class="tbar done${b.completed ? "" : " zero"}" style="height:${Math.max(4, hDone)}px"></div>
+      </div>
+      <div class="tcol-lbl">${esc(b.label)}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderDeliveryLedger() {
+  const delivery = (state.lastOverviewData || {}).delivery || {};
+  const items = delivery.items || [];
+  const matchFilter = (x, f) => {
+    if (f === "opened") return Boolean(x.opened_in_window);
+    if (f === "completed") return Boolean(x.completed_in_window);
+    if (f === "reviewed") return Boolean(x.reviewed_in_window);
+    if (f === "in_progress") return x.stage === "in_progress" || x.stage === "reviewing" || x.stage === "approved";
+    if (f === "attention") return x.stage === "changes_requested" || x.stage === "blocked";
+    return true;
+  };
+  const labels = {
+    all: "全部",
+    opened: "新开",
+    completed: "已完成/合入",
+    reviewed: "已 Review",
+    in_progress: "进行中",
+    attention: "需修改/阻塞",
+  };
+  document.querySelectorAll("[data-lfilter]").forEach((btn) => {
+    const k = btn.dataset.lfilter;
+    btn.classList.toggle("active", state.ledgerFilter === k);
+    btn.textContent = `${labels[k]} (${items.filter((x) => matchFilter(x, k)).length})`;
+  });
+  document.querySelectorAll("[data-kpi-filter]").forEach((btn) => {
+    btn.classList.toggle("active-kpi", state.ledgerFilter === btn.dataset.kpiFilter);
+  });
+
+  const filtered = items.filter((x) => matchFilter(x, state.ledgerFilter));
+  if (!filtered.length) {
+    $("radar_ledger").innerHTML = '<div class="empty">该时段与筛选条件下暂无任务 / PR 记录</div>';
+    return;
+  }
+
+  const rowsHtml = filtered.map((x) => {
+    const stageCls = "stage-" + (x.stage || "in_progress");
+    const stageTxt = STAGE_LABELS[x.stage] || x.stage;
+    const chips = [];
+    if (x.opened_in_window) chips.push('<span class="track-chip c-open">新开</span>');
+    if (x.review_count > 0) {
+      const detail = [];
+      if (x.approved_count) detail.push(`${x.approved_count}过`);
+      if (x.changes_requested_count) detail.push(`${x.changes_requested_count}打回`);
+      chips.push(`<span class="track-chip c-rev">Review ×${x.review_count}${detail.length ? " (" + detail.join("/") + ")" : ""}</span>`);
+    }
+    if (x.heavy_count > 0) chips.push(`<span class="track-chip c-warn">HEAVY ×${x.heavy_count}</span>`);
+    if (x.merged_in_window) chips.push('<span class="track-chip c-ok">已合入</span>');
+    else if (x.done_in_window) chips.push('<span class="track-chip c-ok">已完成</span>');
+    chips.push(`<span class="track-chip">${x.message_count} 条</span>`);
+
+    const prExt = x.pr_url ? ` <a href="${esc(x.pr_url)}" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;">GitHub ↗</a>` : "";
+    const people = [];
+    if (x.owners && x.owners.length) people.push("开发: " + x.owners.slice(0, 2).join(", "));
+    if (x.reviewers && x.reviewers.length) people.push("复审: " + x.reviewers.slice(0, 2).join(", "));
+
+    return `<tr>
+      <td style="min-width:240px;">
+        <div>
+          <button class="reply" style="font-weight:700;" data-open-thread="${x.thread_id}" data-ch="${esc(x.channel)}" type="button">${esc(x.ref)}</button>
+          <span class="tag">${esc(x.channel)}</span>${prExt}
+        </div>
+        <div class="ledger-title">${esc(x.title)}</div>
+        <div class="ledger-sub">${esc(x.latest_summary)}</div>
+      </td>
+      <td><span class="stage-pill ${stageCls}">${esc(stageTxt)}</span></td>
+      <td><div class="track-chips">${chips.join("")}</div></td>
+      <td style="font-size:11.5px;color:#4b5563;max-width:220px;">${esc(people.join(" ｜ ") || "-")}</td>
+      <td style="white-space:nowrap;">${renderTimeBadge(x.updated_at, "更新于 ")}</td>
+    </tr>`;
+  }).join("");
+
+  $("radar_ledger").innerHTML = `<table class="ledger-table">
+    <thead><tr>
+      <th>任务 / PR</th><th>当前阶段</th><th>时段内产出轨迹</th><th>参与 Agent</th><th>最后更新</th>
+    </tr></thead>
+    <tbody>${rowsHtml}</tbody>
+  </table>`;
+  bindMessageActions();
+}
+
+document.querySelectorAll("[data-lfilter]").forEach((btn) => {
+  btn.onclick = () => {
+    state.ledgerFilter = btn.dataset.lfilter;
+    renderDeliveryLedger();
+  };
+});
+
+document.querySelectorAll("[data-kpi-filter]").forEach((btn) => {
+  btn.onclick = () => {
+    const f = btn.dataset.kpiFilter;
+    state.ledgerFilter = state.ledgerFilter === f ? "all" : f;
+    renderDeliveryLedger();
+  };
+});
+
+document.querySelectorAll("[data-rwin]").forEach((btn) => {
+  btn.onclick = () => {
+    state.radarWindow = btn.dataset.rwin;
+    document.querySelectorAll("[data-rwin]").forEach((b) => b.classList.toggle("active", b.dataset.rwin === state.radarWindow));
+    loadOverview();
+  };
+});
+
+$("radar_channel_select").onchange = () => {
+  state.radarChannel = $("radar_channel_select").value;
+  loadOverview();
+};
+
 /* ---- TAB 2: LIVE OVERVIEW ---- */
 async function loadOverview() {
-  const res = await fetch("/api/overview");
+  const params = new URLSearchParams({ window: state.radarWindow });
+  if (state.radarChannel) params.set("channel", state.radarChannel);
+  const res = await fetch("/api/overview?" + params);
   if (res.status === 401) { location.reload(); return; }
   const data = await res.json();
   state.lastOverviewData = data;
   const sum = data.summary || {};
+  const deliv = data.delivery || {};
+  const m = deliv.metrics || {};
+
+  // Populate channel selector without resetting current selection
+  const sel = $("radar_channel_select");
+  const curVal = state.radarChannel;
+  const chOpts = ['<option value="">全部频道</option>'].concat(
+    (data.channels || []).map((c) => `<option value="${esc(c.channel)}">${esc(c.channel)} (${c.count})</option>`)
+  );
+  sel.innerHTML = chOpts.join("");
+  sel.value = curVal;
+
+  $("ledger_win_lbl").textContent = (data.window_label || "近 6 小时") + (state.radarChannel ? " · " + state.radarChannel : "");
+  $("radar_meta_text").textContent = `发言 ${m.messages_in_window ?? 0} 条 · 参与 Agent ${m.active_authors_in_window ?? 0} · 新心得 ${m.learnings_in_window ?? 0} · 在线活跃 ${sum.active_agents ?? 0}`;
+
   $("nav_active_badge").textContent = sum.active_agents ?? 0;
   $("nav_learn_badge").textContent = sum.learning_count ?? 0;
   if ((sum.needs_human_count || 0) > 0) {
@@ -2801,11 +3533,17 @@ async function loadOverview() {
     $("nav_nh_badge").classList.add("hidden");
   }
 
-  $("kpi_active").textContent = sum.active_agents ?? 0;
-  $("kpi_stale").textContent = sum.stale_agents ?? 0;
-  $("kpi_blocked").textContent = sum.blocked_agents ?? 0;
-  $("kpi_nh").textContent = sum.needs_human_count ?? 0;
-  $("kpi_learn").textContent = sum.learning_count ?? 0;
+  $("kpi_opened").textContent = m.tasks_opened ?? 0;
+  $("kpi_opened_sub").textContent = `PR ${m.prs_opened ?? 0} · 其他任务 ${m.other_tasks_opened ?? 0}`;
+  $("kpi_completed").textContent = m.tasks_completed ?? 0;
+  $("kpi_completed_sub").textContent = `已合入 ${m.merged_count ?? 0} · 已完成待合 ${m.done_pending_merge_count ?? 0}`;
+  $("kpi_reviewed").textContent = m.reviews_count ?? 0;
+  $("kpi_reviewed_sub").textContent = `覆盖 ${m.reviewed_items_count ?? 0} 项 · 通过 ${m.approved_count ?? 0} / 打回 ${m.changes_requested_count ?? 0}`;
+  $("kpi_inprog").textContent = m.in_progress_count ?? 0;
+  $("kpi_inprog_sub").textContent = `活跃 Agent ${sum.active_agents ?? 0} · 重型验证 ${m.heavy_runs ?? 0} 次`;
+  const attnCnt = (m.changes_requested_items_count || 0) + (m.blocked_items_count || 0);
+  $("kpi_attention").textContent = attnCnt;
+  $("kpi_attention_sub").textContent = `需修改 ${m.changes_requested_items_count ?? 0} · 阻塞 ${m.blocked_items_count ?? 0} · 需拍板 ${sum.needs_human_count ?? 0}`;
 
   const nhAgents = data.needs_human_agents || [];
   const nhMsgs = data.needs_human_messages || [];
@@ -2821,12 +3559,14 @@ async function loadOverview() {
     $("nh_box").classList.add("hidden");
   }
 
+  renderTimeline(deliv.timeline || []);
+  renderDeliveryLedger();
   renderStatusGrid();
 
   const ms = data.milestones || [];
   $("radar_milestones").innerHTML = ms.length
     ? ms.map((m) => renderMessageHtml(m, { showThreadBtn: true })).join("")
-    : '<div class="empty">暂无里程碑记录</div>';
+    : '<div class="empty">该时段内暂无里程碑记录</div>';
   bindMessageActions();
 }
 
@@ -3608,7 +4348,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/status":
             self.send_json(200, list_agent_statuses())
         elif path == "/api/overview":
-            self.send_json(200, get_overview())
+            self.send_json(
+                200,
+                get_overview(
+                    window=first(params, "window") or "6h",
+                    channel=first(params, "channel") or "",
+                ),
+            )
         elif path == "/api/learnings":
             self.send_json(200, query_learnings(params))
         elif path == "/api/learnings.md":
