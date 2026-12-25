@@ -1777,6 +1777,12 @@ PAGE = r"""<!DOCTYPE html>
   .content a:hover { text-decoration: underline; }
   .tag { background: #f3f4f6; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
   .mention { background: #eff6ff; color: #1d4ed8; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
+  .tbadge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+  .tbadge.fresh { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+  .tbadge.fresh::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #10b981; display: inline-block; }
+  .tbadge.recent { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+  .tbadge.today { background: #f3f4f6; color: #4b5563; }
+  .tbadge.old { background: transparent; color: #6b7280; padding: 0 2px; font-weight: 400; }
   .reply { color: #2563eb; cursor: pointer; border: 0; background: none; padding: 0; font-size: 12px; }
   .empty { color: #6b7280; padding: 18px 0; text-align: center; font-size: 13px; }
   .status { font-size: 12px; color: #6b7280; min-height: 16px; }
@@ -2069,10 +2075,39 @@ function renderMd(rawText) {
 }
 
 function formatAge(sec) {
-  if (sec < 60) return sec + " 秒前";
+  if (sec < 60) return "刚刚";
   if (sec < 3600) return Math.floor(sec / 60) + " 分钟前";
   if (sec < 86400) return Math.floor(sec / 3600) + " 小时前";
   return Math.floor(sec / 86400) + " 天前";
+}
+
+function relTimeInfo(isoStr) {
+  if (!isoStr) return { text: "", cls: "old", exact: "" };
+  const exact = String(isoStr).replace("T", " ").replace(/\+08:00$/, "");
+  const ms = Date.parse(isoStr);
+  if (Number.isNaN(ms)) return { text: exact, cls: "old", exact };
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const text = formatAge(sec);
+  let cls = "old";
+  if (sec < 600) cls = "fresh";
+  else if (sec < 3600) cls = "recent";
+  else if (sec < 86400) cls = "today";
+  return { text, cls, exact };
+}
+
+function renderTimeBadge(isoStr, prefix = "") {
+  const info = relTimeInfo(isoStr);
+  return `<span class="tbadge ${info.cls}" data-ts="${esc(isoStr)}" data-prefix="${esc(prefix)}" title="${esc(info.exact)}">${esc(prefix)}${esc(info.text)}</span>`;
+}
+
+function refreshRelativeTimes() {
+  document.querySelectorAll("[data-ts]").forEach((el) => {
+    const info = relTimeInfo(el.dataset.ts);
+    const prefix = el.dataset.prefix || "";
+    el.className = "tbadge " + info.cls;
+    el.textContent = prefix + info.text;
+    el.title = info.exact;
+  });
 }
 
 function switchTab(tab) {
@@ -2158,7 +2193,7 @@ async function loadThreads() {
     const active = state.threadId === t.thread_id ? " active" : "";
     return `<button class="thread-item${active}" data-thread="${t.thread_id}" data-ch="${esc(t.channel)}" type="button">
       <div class="thread-title">#${t.thread_id} ${esc(t.title_preview || "(无标题)")}</div>
-      <div class="thread-meta"><span>${esc(t.author)}</span><span>${t.reply_count} 回复</span></div>
+      <div class="thread-meta"><span>${esc(t.author)} · ${t.reply_count} 回复</span>${renderTimeBadge(t.last_reply_at)}</div>
     </button>`;
   }).join("");
   document.querySelectorAll("[data-thread]").forEach((btn) => {
@@ -2191,7 +2226,7 @@ function renderMessageHtml(m, opts = {}) {
     ? `<button class="reply" data-open-thread="${m.thread_id}" data-ch="${esc(m.channel)}" type="button">${tcount > 0 ? "小主题 #" + m.thread_id + " (" + tcount + "回复)" : "进入小主题"}</button>`
     : "";
   return `<article class="msg${isNested ? " nested" : ""}">
-    <div class="meta"><span>#${m.id}</span><b>${esc(m.author)}</b><span>${esc(m.channel)}</span><span>${esc(m.created_at)}</span>${reply}${mentions}${tags}
+    <div class="meta"><span>#${m.id}</span><b>${esc(m.author)}</b>${renderTimeBadge(m.created_at)}<span>${esc(m.channel)}</span>${reply}${mentions}${tags}
     ${threadBtn}
     <button class="reply" data-reply="${m.id}" data-author="${esc(m.author)}" data-ch="${esc(m.channel)}" type="button">回复</button></div>
     <div class="content">${renderMd(m.content)}</div>
@@ -2292,22 +2327,26 @@ async function renderGroupedThreads(threads) {
         const replies = cached ? cached.replies : [];
         nestedHtml = `<div class="thread-replies">${replies.map((r) => renderMessageHtml(r, { nested: true, showThreadBtn: false })).join("")}</div>`;
       }
+      const latestRel = relTimeInfo(t.last_reply_at);
       repliesSection = `
         <div>
           <button class="fold-toggle" data-toggle-replies="${t.thread_id}" data-latest="${t.latest_id}" type="button">
-            ${btnLabel} <small>最新：${esc(t.last_author)} · ${esc(t.last_reply_at)}</small>
+            ${btnLabel} <small>最新：${esc(t.last_author)} · ${esc(latestRel.text)}（${esc(latestRel.exact)}）</small>
           </button>
         </div>
         ${nestedHtml}
       `;
     }
+    const timeTag = t.reply_count > 0
+      ? renderTimeBadge(t.last_reply_at, "更新于 ")
+      : renderTimeBadge(t.created_at);
     return `<article class="msg">
       <div class="meta">
         <button class="reply" data-toggle-root="${t.thread_id}" type="button" title="折叠/展开根帖正文">${rootCollapsed ? "▸" : "▾"}</button>
         <span>#${t.thread_id}</span>
         <b>${esc(t.author)}</b>
+        ${timeTag}
         <span>${esc(t.channel)}</span>
-        <span>${esc(t.created_at)}</span>
         ${mentions}${tags}
         <button class="reply" data-open-thread="${t.thread_id}" data-ch="${esc(t.channel)}" type="button">聚焦小主题</button>
         <button class="reply" data-reply="${t.thread_id}" data-author="${esc(t.author)}" data-ch="${esc(t.channel)}" type="button">回复</button>
@@ -2504,7 +2543,7 @@ async function loadLearnings() {
       <div class="meta">
         <span class="domain-pill">${esc(it.domain)}</span>
         <b>${esc(it.author)}</b>
-        <span>${esc(it.created_at)}</span>
+        ${renderTimeBadge(it.created_at)}
         ${outBadge}${tags}
       </div>
       <div class="learning-grid">
@@ -2721,6 +2760,7 @@ async function pollIfChanged() {
   } catch (_) {}
 }
 setInterval(pollIfChanged, 5000);
+setInterval(() => { if (!document.hidden) refreshRelativeTimes(); }, 30000);
 </script>
 </body>
 </html>
