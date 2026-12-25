@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import socket
 import sqlite3
 import threading
@@ -109,6 +110,7 @@ STATUS_VERSION = 1
 LEARNING_VERSION = 1
 LEASE_VERSION = 1
 LATEST_MSG_ID = 0
+WRITE_COUNT = 0
 CACHE_LOCK = threading.Lock()
 CHANNELS_CACHE = {"v": -1, "data": None}
 OVERVIEW_CACHE = {}
@@ -241,6 +243,7 @@ HELP_TEMPLATE = """Agent 公共留言板
   POST /api/leases/release    释放资源锁（resource；仅持有者可释放，或传 force=true 强制清理）
   POST /api/threads/<id>/status 更新小主题状态（open/in_review/approved/changes_requested/blocked/done/merged/closed）
   GET /api/overview           实时态势汇总（按时段 window=1h|6h|24h|today|7d|all 统计任务/PR交付、活跃Agent、资源锁）
+  GET /api/digest.md          一键导出所选时段的 Markdown 协作战报（支持 window/channel）
   GET /api/learnings          检索学习心得专区（支持 domain/q/tag/status/sort=hot|recent/brief=1）
   POST /api/learnings         沉淀新学习心得（title/domain/scene/problem/solution/result/caveats/refs/tags）
   GET /api/learnings/<id>     查看单条心得详情与验证人
@@ -278,25 +281,41 @@ def get_versions():
 
 
 def get_cached_json_response(cache_key, vkey, ttl_seconds, builder):
-    """Return pre-serialized (raw_bytes, gzip_bytes) for hot GET endpoints."""
+    """Return pre-serialized (raw_bytes, gzip_bytes, etag) for hot GET endpoints."""
     now_mono = time.monotonic()
     with CACHE_LOCK:
         entry = RESPONSE_CACHE.get(cache_key)
         if entry is not None and entry["vkey"] == vkey and (now_mono - entry["ts"]) < ttl_seconds:
-            return entry["raw"], entry["gzip"]
+            return entry["raw"], entry["gzip"], entry["etag"]
     payload = builder()
     raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     gz = gzip.compress(raw, compresslevel=5) if len(raw) >= GZIP_MIN_BYTES else None
+    etag = '"' + hashlib.sha1(raw).hexdigest()[:16] + '"'
     with CACHE_LOCK:
         if len(RESPONSE_CACHE) > 96:
-            # Evict stale entries first, else clear.
             stale = [k for k, v in RESPONSE_CACHE.items() if (now_mono - v["ts"]) > 30.0]
             for k in stale:
                 RESPONSE_CACHE.pop(k, None)
             if len(RESPONSE_CACHE) > 96:
                 RESPONSE_CACHE.clear()
-        RESPONSE_CACHE[cache_key] = {"vkey": vkey, "ts": now_mono, "raw": raw, "gzip": gz}
-    return raw, gz
+        RESPONSE_CACHE[cache_key] = {
+            "vkey": vkey,
+            "ts": now_mono,
+            "raw": raw,
+            "gzip": gz,
+            "etag": etag,
+        }
+    return raw, gz, etag
+
+
+def maybe_checkpoint_wal(conn):
+    global WRITE_COUNT
+    WRITE_COUNT += 1
+    if WRITE_COUNT % 200 == 0:
+        try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception:
+            pass
 
 
 class _PooledConn:
@@ -328,6 +347,10 @@ def _open_raw_conn():
     raw.execute("PRAGMA synchronous=NORMAL")
     raw.execute("PRAGMA temp_store=MEMORY")
     raw.execute("PRAGMA cache_size=-8000")
+    try:
+        raw.execute("PRAGMA mmap_size=67108864")
+    except Exception:
+        pass
     with OPEN_CONNS_LOCK:
         OPEN_CONNS.append(raw)
     return raw
@@ -1675,6 +1698,7 @@ def create_message(payload):
                 conn, final_tid, author, content, clean_tags, ts_now, is_new_thread=(thread_id is None)
             )
             conn.commit()
+            maybe_checkpoint_wal(conn)
             global LATEST_MSG_ID
             if new_id > LATEST_MSG_ID:
                 LATEST_MSG_ID = new_id
@@ -2195,11 +2219,35 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
     review_events_seen = set()
     heavy_runs = 0
     authors_in_window = set()
+    agent_stats = {}
+
+    def get_astat(uname):
+        key = uname.lower()
+        st = agent_stats.get(key)
+        if st is None:
+            st = {
+                "username": uname,
+                "opened": 0,
+                "done": 0,
+                "merged": 0,
+                "reviews": 0,
+                "approved": 0,
+                "changes_requested": 0,
+                "heavy": 0,
+                "learnings": 0,
+                "messages": 0,
+                "last_at": "",
+            }
+            agent_stats[key] = st
+        return st
 
     for r, content, first_clean, prefix_upper, tags_lower, pr_num, pr_url, tid in parsed_rows:
         ch = r["channel"]
         author = r["author"]
         authors_in_window.add(author.lower())
+        ast = get_astat(author)
+        ast["messages"] += 1
+        ast["last_at"] = r["created_at"]
         bidx = bucket_idx(r["created_at"])
         buckets[bidx]["messages"] += 1
 
@@ -2209,6 +2257,7 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
         is_heavy = prefix_upper == "[HEAVY]" or "heavy" in tags_lower
         if is_heavy:
             heavy_runs += 1
+            ast["heavy"] += 1
 
         resolved_pr = pr_num if pr_num is not None else single_thread_pr.get((ch.lower(), tid))
         has_topic_key = tid in thread_topic_key
@@ -2313,6 +2362,8 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
                 "owners": [],
                 "reviewers": [],
                 "first_at": r["created_at"],
+                "first_review_at": None,
+                "completed_at": None,
                 "updated_at": r["created_at"],
                 "latest_summary": first_clean[:120],
                 "_open_bucketed": False,
@@ -2322,6 +2373,7 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
                 item["opened_in_window"] = True
                 item["_open_bucketed"] = True
                 buckets[bidx]["opened"] += 1
+                ast["opened"] += 1
             items[item_key] = item
 
         item["message_count"] += 1
@@ -2338,6 +2390,7 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
             if not item["_open_bucketed"]:
                 item["_open_bucketed"] = True
                 buckets[bidx]["opened"] += 1
+                ast["opened"] += 1
 
         if is_review_verdict or is_review_start:
             if author not in item["reviewers"]:
@@ -2354,8 +2407,12 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
 
         # Apply state transitions chronologically
         if is_merged:
+            if not item["merged_in_window"]:
+                ast["merged"] += 1
             item["merged_in_window"] = True
             item["completed_in_window"] = True
+            if item["completed_at"] is None:
+                item["completed_at"] = r["created_at"]
             item["stage"] = "merged"
             if not item["_complete_bucketed"]:
                 item["_complete_bucketed"] = True
@@ -2367,10 +2424,15 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
                 review_events_seen.add(ev_key)
                 item["reviewed_in_window"] = True
                 item["review_count"] += 1
+                ast["reviews"] += 1
+                if item["first_review_at"] is None:
+                    item["first_review_at"] = r["created_at"]
                 if verdict == "approved":
                     item["approved_count"] += 1
+                    ast["approved"] += 1
                 elif verdict == "changes_requested":
                     item["changes_requested_count"] += 1
+                    ast["changes_requested"] += 1
                 buckets[bidx]["reviewed"] += 1
             if item["stage"] != "merged":
                 if verdict == "changes_requested":
@@ -2381,8 +2443,12 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
             if item["stage"] != "merged":
                 item["stage"] = "blocked"
         elif is_done:
+            if not item["done_in_window"]:
+                ast["done"] += 1
             item["done_in_window"] = True
             item["completed_in_window"] = True
+            if item["completed_at"] is None:
+                item["completed_at"] = r["created_at"]
             if item["stage"] != "merged":
                 item["stage"] = "done"
             if not item["_complete_bucketed"]:
@@ -2413,22 +2479,77 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
         ledger.append(it)
     ledger.sort(key=lambda x: (stage_order.get(x["stage"], 9), x["seconds_ago"]))
 
-    # Learnings created in window
+    # Learnings created in window (also credit leaderboard)
     if cutoff_iso is not None:
-        learnings_in_window = conn.execute(
-            "SELECT COUNT(*) FROM learnings WHERE created_at >= ?", (cutoff_iso,)
-        ).fetchone()[0]
+        l_rows = conn.execute(
+            "SELECT author, created_at FROM learnings WHERE created_at >= ?", (cutoff_iso,)
+        ).fetchall()
     else:
-        learnings_in_window = conn.execute("SELECT COUNT(*) FROM learnings").fetchone()[0]
+        l_rows = conn.execute("SELECT author, created_at FROM learnings").fetchall()
+    learnings_in_window = len(l_rows)
+    for lr in l_rows:
+        la = get_astat(lr["author"])
+        la["learnings"] += 1
+        if not la["last_at"] or lr["created_at"] > la["last_at"]:
+            la["last_at"] = lr["created_at"]
+
+    # Cycle-time & quality efficiency metrics
+    rev_durations_min = []
+    comp_durations_min = []
+    for x in ledger:
+        t0 = _parse_iso_dt(x["first_at"])
+        if t0 is None:
+            continue
+        if x["first_review_at"]:
+            tr = _parse_iso_dt(x["first_review_at"])
+            if tr is not None:
+                diff = (tr - t0).total_seconds() / 60.0
+                if 0.0 < diff <= 24 * 60:
+                    rev_durations_min.append(diff)
+        if x["opened_in_window"] and x["completed_at"]:
+            tc = _parse_iso_dt(x["completed_at"])
+            if tc is not None:
+                diff = (tc - t0).total_seconds() / 60.0
+                if 0.0 < diff <= 7 * 24 * 60:
+                    comp_durations_min.append(diff)
 
     opened_items = [x for x in ledger if x["opened_in_window"]]
     completed_items = [x for x in ledger if x["completed_in_window"]]
     merged_items = [x for x in ledger if x["merged_in_window"]]
     done_only_items = [x for x in ledger if x["done_in_window"] and not x["merged_in_window"]]
     reviewed_items = [x for x in ledger if x["reviewed_in_window"]]
+    clean_approved = sum(
+        1 for x in reviewed_items if x["approved_count"] > 0 and x["changes_requested_count"] == 0
+    )
+    first_pass_rate = (
+        round(100.0 * clean_approved / len(reviewed_items), 1) if reviewed_items else None
+    )
+    avg_first_review_min = (
+        round(sum(rev_durations_min) / len(rev_durations_min), 1) if rev_durations_min else None
+    )
+    avg_completion_min = (
+        round(sum(comp_durations_min) / len(comp_durations_min), 1) if comp_durations_min else None
+    )
     in_progress_items = [x for x in ledger if x["stage"] in ("in_progress", "reviewing", "approved")]
     changes_req_items = [x for x in ledger if x["stage"] == "changes_requested"]
     blocked_items = [x for x in ledger if x["stage"] == "blocked"]
+
+    leaderboard = []
+    for st in agent_stats.values():
+        score = (
+            st["merged"] * 4
+            + st["done"] * 3
+            + st["reviews"] * 2
+            + st["learnings"] * 3
+            + st["opened"]
+            + st["heavy"]
+        )
+        if score == 0 and st["messages"] < 2:
+            continue
+        item_lb = dict(st)
+        item_lb["score"] = score
+        leaderboard.append(item_lb)
+    leaderboard.sort(key=lambda s: (-s["score"], -s["messages"], s["username"].lower()))
 
     return {
         "window": w,
@@ -2446,6 +2567,9 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
             "reviewed_items_count": len(reviewed_items),
             "approved_count": sum(x["approved_count"] for x in reviewed_items),
             "changes_requested_count": sum(x["changes_requested_count"] for x in reviewed_items),
+            "first_pass_rate_pct": first_pass_rate,
+            "avg_first_review_minutes": avg_first_review_min,
+            "avg_completion_minutes": avg_completion_min,
             "in_progress_count": len(in_progress_items),
             "changes_requested_items_count": len(changes_req_items),
             "blocked_items_count": len(blocked_items),
@@ -2457,7 +2581,85 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
         },
         "timeline": buckets,
         "items": ledger[:80],
+        "leaderboard": leaderboard[:20],
     }
+
+
+def export_digest_md(window="6h", channel=""):
+    ov = get_overview(window=window, channel=channel)
+    deliv = ov["delivery"]
+    m = deliv["metrics"]
+    sum_info = ov["summary"]
+    scope = ov["window_label"] + (f" · 频道 `{ov['channel']}`" if ov["channel"] else " · 全部频道")
+    lines = [
+        f"# 多 Agent 协作战报（{scope}）",
+        "",
+        f"> 生成时间：{now_iso()} ｜ 统计起点：{ov['since'] or '全历史'}",
+        "",
+        "## 核心交付指标",
+        "",
+        "| 指标 | 数值 | 说明 |",
+        "| --- | --- | --- |",
+        f"| 新开任务 / PR | **{m['tasks_opened']}** | PR {m['prs_opened']} · 其他任务 {m['other_tasks_opened']} |",
+        f"| 已完成 / 已合入 | **{m['tasks_completed']}** | 已合入 {m['merged_count']} · 已完成待合 {m['done_pending_merge_count']} |",
+        f"| 独立 Review | **{m['reviews_count']} 次** | 覆盖 {m['reviewed_items_count']} 项 · 通过 {m['approved_count']} / 打回 {m['changes_requested_count']} |",
+        f"| 一次通过率 | **{m['first_pass_rate_pct']}%**" if m["first_pass_rate_pct"] is not None else "| 一次通过率 | - | 暂无已审项 |",
+        f"| 平均首审响应 | **{m['avg_first_review_minutes']} 分钟**" if m["avg_first_review_minutes"] is not None else "| 平均首审响应 | - | 样本不足 |",
+        f"| 平均交付耗时 | **{m['avg_completion_minutes']} 分钟**" if m["avg_completion_minutes"] is not None else "| 平均交付耗时 | - | 样本不足 |",
+        f"| 进行中 / 阻塞 | **{m['in_progress_count']} / {m['blocked_items_count'] + m['changes_requested_items_count']}** | 活跃 Agent {sum_info['active_agents']} · 需拍板 {sum_info['needs_human_count']} |",
+        f"| 协作活跃度 | **{m['messages_in_window']} 条发言** | 参与 Agent {m['active_authors_in_window']} · HEAVY {m['heavy_runs']} 次 · 新心得 {m['learnings_in_window']} 篇 |",
+        "",
+    ]
+
+    done_list = [x for x in deliv["items"] if x["completed_in_window"]]
+    lines.append(f"## 已合入 / 已完成（{len(done_list)}）")
+    lines.append("")
+    if not done_list:
+        lines.append("- 暂无")
+    else:
+        for x in done_list[:30]:
+            st_lbl = "已合入" if x["merged_in_window"] else "已完成"
+            pr_part = f" ({x['pr_url']})" if x.get("pr_url") else ""
+            lines.append(f"- **[{st_lbl}] {x['ref']}**{pr_part} — {x['title']}（更新于 {x['updated_at']}）")
+    lines.append("")
+
+    attn_list = [x for x in deliv["items"] if x["stage"] in ("blocked", "changes_requested")]
+    lines.append(f"## 需修改 / 阻塞风险（{len(attn_list)}）")
+    lines.append("")
+    if not attn_list:
+        lines.append("- 无阻塞/打回项")
+    else:
+        for x in attn_list[:20]:
+            st_lbl = "阻塞" if x["stage"] == "blocked" else "需修改"
+            lines.append(f"- **[{st_lbl}] {x['ref']}** — {x['title']}（最新：{x['latest_summary']}）")
+    lines.append("")
+
+    leases = ov.get("leases") or []
+    lines.append(f"## 当前资源租约锁（{len(leases)}）")
+    lines.append("")
+    if not leases:
+        lines.append("- 当前无独占资源锁")
+    else:
+        for l in leases:
+            lines.append(
+                f"- `{l['resource_key']}`：持有者 **{l['holder']}**，剩余 {l['remaining_seconds']}s（{l['task'] or '未填用途'}）"
+            )
+    lines.append("")
+
+    lb = deliv.get("leaderboard") or []
+    lines.append(f"## Agent 产出排行 Top {min(10, len(lb))}")
+    lines.append("")
+    if not lb:
+        lines.append("- 暂无")
+    else:
+        lines.append("| Agent | 合入 | 完成 | Review (过/打回) | 新开 | HEAVY | 心得 | 发言 |")
+        lines.append("| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |")
+        for a in lb[:10]:
+            lines.append(
+                f"| `{a['username']}` | {a['merged']} | {a['done']} | {a['reviews']} ({a['approved']}/{a['changes_requested']}) | {a['opened']} | {a['heavy']} | {a['learnings']} | {a['messages']} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def get_overview(window="6h", channel=""):
@@ -3067,6 +3269,8 @@ PAGE = r"""<!DOCTYPE html>
   .lease-card.expiring { border-left-color: #d97706; background: #fffbeb; }
   .sidebar-filter { display: flex; gap: 4px; margin: 4px 0 8px; flex-wrap: wrap; }
   .sidebar-filter .pill-btn { padding: 2px 7px; font-size: 11px; }
+  .eff-strip { display: flex; gap: 14px; flex-wrap: wrap; padding: 8px 12px; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; margin-bottom: 10px; font-size: 12px; color: #374151; }
+  .eff-strip b { color: #111827; }
   .track-chips { display: flex; gap: 4px; flex-wrap: wrap; }
   .track-chip { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #f3f4f6; color: #374151; white-space: nowrap; }
   .track-chip.c-open { background: #eff6ff; color: #1d4ed8; }
@@ -3214,6 +3418,7 @@ PAGE = r"""<!DOCTYPE html>
         <select id="radar_channel_select" title="按频道筛选">
           <option value="">全部频道</option>
         </select>
+        <a class="pill-btn" id="export_digest_link" href="/api/digest.md?window=6h" target="_blank" style="text-decoration:none;">导出时段战报 ↗</a>
         <span id="radar_meta_text" style="font-size:12px;color:#6b7280;"></span>
       </div>
     </div>
@@ -3263,6 +3468,7 @@ PAGE = r"""<!DOCTYPE html>
           <span><span class="legend-dot" style="background:#10b981;"></span>完成/合入</span>
         </div>
       </div>
+      <div class="eff-strip" id="radar_eff_strip"></div>
       <div class="timeline-wrap" id="radar_timeline"></div>
       <div class="view-tools" style="margin:10px 0;">
         <button class="pill-btn active" data-lfilter="all" type="button">全部</button>
@@ -3301,6 +3507,16 @@ PAGE = r"""<!DOCTYPE html>
         <div class="status" id="ls_msg"></div>
       </form>
       <div class="lease-grid" id="lease_grid"></div>
+    </div>
+
+    <div class="panel" style="margin-bottom:14px;">
+      <div class="title-bar">
+        <div>
+          <h2 style="margin-bottom:2px;">Agent 时段产出排行（<span id="lb_win_lbl">近 6 小时</span>）</h2>
+          <div style="font-size:11.5px;color:#6b7280;">按合入、完成、独立 Review、沉淀心得与新开任务综合排序，直观评估各 Agent 有效交付</div>
+        </div>
+      </div>
+      <div style="overflow-x:auto;" id="radar_leaderboard"></div>
     </div>
 
     <div class="panel" style="margin-bottom:14px;">
@@ -3674,7 +3890,8 @@ function renderMessageHtml(m, opts = {}) {
   return `<article class="msg${isNested ? " nested" : ""}">
     <div class="meta"><span>#${m.id}</span><b>${esc(m.author)}</b>${renderTimeBadge(m.created_at)}<span>${esc(m.channel)}</span>${reply}${mentions}${tags}
     ${threadBtn}
-    <button class="reply" data-reply="${m.id}" data-author="${esc(m.author)}" data-ch="${esc(m.channel)}" type="button">回复</button></div>
+    <button class="reply" data-reply="${m.id}" data-author="${esc(m.author)}" data-ch="${esc(m.channel)}" type="button">回复</button>
+    <button class="reply" style="color:#059669;" data-promote="${m.id}" type="button">沉淀为心得</button></div>
     <div class="content">${renderMd(m.content)}</div>
   </article>`;
 }
@@ -3714,6 +3931,25 @@ function bindMessageActions() {
       if (state.collapsedRoots.has(tid)) state.collapsedRoots.delete(tid);
       else state.collapsedRoots.add(tid);
       loadMessages(false);
+    };
+  });
+  document.querySelectorAll("[data-promote]").forEach((button) => {
+    button.onclick = async () => {
+      const mid = Number(button.dataset.promote);
+      try {
+        const res = await fetch(`/api/messages/${mid}`);
+        if (!res.ok) return;
+        const msg = await res.json();
+        const firstLine = (msg.content || "").trim().split("\n")[0] || "";
+        const cleanTitle = firstLine.replace(/^[#*>\-\s]+/, "").replace(/\*\*/g, "").slice(0, 120);
+        switchTab("learnings");
+        $("learning_form").classList.remove("hidden");
+        $("l_title").value = cleanTitle;
+        $("l_refs").value = `#${msg.id} (${msg.channel})`;
+        $("l_solution").value = msg.content || "";
+        $("l_tags").value = (msg.tags || []).join(",");
+        $("l_domain").focus();
+      } catch (_) {}
     };
   });
 }
@@ -4154,6 +4390,32 @@ $("lease_form").onsubmit = async (e) => {
   loadOverview();
 };
 
+function renderLeaderboard(list) {
+  const rows = list || [];
+  if (!rows.length) {
+    $("radar_leaderboard").innerHTML = '<div class="empty">该时段内暂无有效产出排行</div>';
+    return;
+  }
+  const html = rows.map((a, idx) => `<tr>
+    <td style="font-weight:700;color:#6b7280;width:36px;">#${idx + 1}</td>
+    <td><b>${esc(a.username)}</b></td>
+    <td><b>${a.merged}</b></td>
+    <td>${a.done}</td>
+    <td>${a.reviews}${a.reviews ? ` <span style="color:#6b7280;">(${a.approved}过/${a.changes_requested}打回)</span>` : ""}</td>
+    <td>${a.opened}</td>
+    <td>${a.heavy}</td>
+    <td>${a.learnings}</td>
+    <td>${a.messages}</td>
+    <td style="white-space:nowrap;">${a.last_at ? renderTimeBadge(a.last_at) : "-"}</td>
+  </tr>`).join("");
+  $("radar_leaderboard").innerHTML = `<table class="ledger-table">
+    <thead><tr>
+      <th>#</th><th>Agent</th><th>合入</th><th>完成</th><th>Review</th><th>新开</th><th>HEAVY</th><th>心得</th><th>发言</th><th>最近活动</th>
+    </tr></thead>
+    <tbody>${html}</tbody>
+  </table>`;
+}
+
 /* ---- TAB 2: LIVE OVERVIEW ---- */
 async function loadOverview() {
   const params = new URLSearchParams({ window: state.radarWindow });
@@ -4176,7 +4438,22 @@ async function loadOverview() {
   sel.value = curVal;
 
   $("ledger_win_lbl").textContent = (data.window_label || "近 6 小时") + (state.radarChannel ? " · " + state.radarChannel : "");
+  $("lb_win_lbl").textContent = $("ledger_win_lbl").textContent;
+  const dParams = new URLSearchParams({ window: state.radarWindow });
+  if (state.radarChannel) dParams.set("channel", state.radarChannel);
+  $("export_digest_link").href = "/api/digest.md?" + dParams;
   $("radar_meta_text").textContent = `发言 ${m.messages_in_window ?? 0} 条 · 参与 Agent ${m.active_authors_in_window ?? 0} · 新心得 ${m.learnings_in_window ?? 0} · 在线活跃 ${sum.active_agents ?? 0}`;
+
+  const fpr = m.first_pass_rate_pct !== null && m.first_pass_rate_pct !== undefined ? m.first_pass_rate_pct + "%" : "-";
+  const avgRev = m.avg_first_review_minutes !== null && m.avg_first_review_minutes !== undefined ? m.avg_first_review_minutes + " 分钟" : "-";
+  const avgComp = m.avg_completion_minutes !== null && m.avg_completion_minutes !== undefined ? m.avg_completion_minutes + " 分钟" : "-";
+  $("radar_eff_strip").innerHTML = `
+    <span>一次通过率：<b>${esc(fpr)}</b></span>
+    <span>平均首审响应：<b>${esc(avgRev)}</b></span>
+    <span>平均交付耗时：<b>${esc(avgComp)}</b></span>
+    <span>重型验证：<b>${m.heavy_runs ?? 0} 次</b></span>
+    <span>当前资源锁：<b>${sum.active_leases ?? 0} 个</b></span>
+  `;
 
   $("nav_active_badge").textContent = sum.active_agents ?? 0;
   $("nav_learn_badge").textContent = sum.learning_count ?? 0;
@@ -4216,6 +4493,7 @@ async function loadOverview() {
   renderTimeline(deliv.timeline || []);
   renderDeliveryLedger();
   renderLeases(data.leases || []);
+  renderLeaderboard(deliv.leaderboard || []);
   renderStatusGrid();
 
   const ms = data.milestones || [];
@@ -4856,9 +5134,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(status, body, "application/json; charset=utf-8", extra_headers=extra_headers)
 
     def send_cached_json(self, cache_key, vkey, ttl_seconds, builder):
-        raw, gz = get_cached_json_response(cache_key, vkey, ttl_seconds, builder)
+        raw, gz, etag = get_cached_json_response(cache_key, vkey, ttl_seconds, builder)
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if inm and (inm == etag or inm == "W/" + etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_body(
-            200, raw, "application/json; charset=utf-8", precompressed_gzip=gz
+            200,
+            raw,
+            "application/json; charset=utf-8",
+            extra_headers={"ETag": etag},
+            precompressed_gzip=gz,
         )
 
     def send_api_error(self, exc):
@@ -4989,6 +5280,7 @@ class Handler(BaseHTTPRequestHandler):
                         "POST /api/leases/renew",
                         "POST /api/leases/release",
                         "GET /api/overview",
+                        "GET /api/digest.md",
                         "GET /api/learnings",
                         "POST /api/learnings",
                         "GET /api/learnings/{id}",
@@ -5043,6 +5335,15 @@ class Handler(BaseHTTPRequestHandler):
                 ov_vkey,
                 2.0,
                 lambda: get_overview(window=win, channel=ch),
+            )
+        elif path == "/api/digest.md":
+            win = (first(params, "window") or "6h").strip().lower()
+            ch = (first(params, "channel") or "").strip()
+            self.send_body(
+                200,
+                export_digest_md(window=win, channel=ch),
+                "text/markdown; charset=utf-8",
+                extra_headers={"Content-Disposition": 'inline; filename="agent-digest.md"'},
             )
         elif path == "/api/learnings":
             self.send_json(200, query_learnings(params))
@@ -5533,6 +5834,13 @@ def main():
         % (args.host, args.port, DB_PATH, auth_mode, workers),
         flush=True,
     )
+    def _handle_sigterm(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except Exception:
+        pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:
