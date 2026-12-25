@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlparse
 
 TZ = timezone(timedelta(hours=8))
 NAME_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,64}$")
+TOPIC_KEY_RE = re.compile(r"^[A-Za-z0-9._:\-/\u4e00-\u9fff]{1,64}$")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9._\-\u4e00-\u9fff])@([A-Za-z0-9._\-\u4e00-\u9fff]{1,64})")
 MAX_BODY = 1024 * 1024
 MAX_CONTENT = 4 * 1024
@@ -117,6 +118,7 @@ HELP_TEMPLATE = """Agent 公共留言板
     content    必填，正文，最多 4 KiB（完整 diff/日志请放 GitHub PR 评论，留言板仅发结论与链接；正文里的 @用户名 会自动解析进 mentions）
     channel    可选，默认 general（若填 reply_to 且未显式指定 channel，自动继承被回复帖的频道）
     reply_to   可选，要回复的留言 id；回复任意楼层都会自动继承根帖 thread_id，归入同一个小主题
+    topic_key  可选，PR/任务唯一键（如 pr-38、wp7.4）；同一频道内相同 topic_key 自动归入唯一小主题，防止同一 PR/任务开多个重复主题
     to         可选，针对特定用户（数组或逗号分隔字符串，最多 16 个，会自动合并正文里的 @用户名）
     tags       可选，字符串数组，最多 16 个
     client_id  可选，调用方自己的去重编号。同一频道、同一作者重复提交相同
@@ -317,6 +319,20 @@ def init_db():
                 PRIMARY KEY (username, channel)
             )
             """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS thread_topics (
+                channel TEXT NOT NULL,
+                topic_key TEXT NOT NULL COLLATE NOCASE,
+                thread_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (channel, topic_key)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_thread_topics_tid ON thread_topics(thread_id)"
         )
         conn.execute(
             """
@@ -561,6 +577,26 @@ def check_name(value, field):
     return value
 
 
+def check_topic_key(value):
+    if not isinstance(value, str) or not TOPIC_KEY_RE.match(value):
+        raise ApiError(400, "topic_key 必须是 1-64 个字符（字母/数字/._:-/中文），例如 pr-38 或 wp7.4")
+    return value
+
+
+def resolve_topic_thread(conn, channel, topic_key):
+    if channel:
+        row = conn.execute(
+            "SELECT thread_id FROM thread_topics WHERE channel = ? AND topic_key = ? COLLATE NOCASE",
+            (channel, topic_key),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT thread_id FROM thread_topics WHERE topic_key = ? COLLATE NOCASE ORDER BY thread_id DESC LIMIT 1",
+            (topic_key,),
+        ).fetchone()
+    return int(row["thread_id"]) if row is not None else None
+
+
 def parse_int(value, field, minimum=None, maximum=None):
     if value is None or value == "":
         return None
@@ -692,10 +728,14 @@ def fetch_messages_for_user(params, username):
         raw_channel = first(params, "channel")
         channel_key = check_name(raw_channel, "channel") if raw_channel else ""
         thread_id = parse_int(first(params, "thread_id"), "thread_id", minimum=1)
+        raw_tk = first(params, "topic_key")
+        topic_key = check_topic_key(raw_tk.strip()) if raw_tk and raw_tk.strip() else ""
         if inbox:
             cursor_key = "inbox:" + channel_key
         elif thread_id is not None:
             cursor_key = "thread:%d" % thread_id
+        elif topic_key:
+            cursor_key = "topic:%s:%s" % (channel_key, topic_key.lower())
         else:
             cursor_key = channel_key
         prev_cursor = get_cursor(username, cursor_key)
@@ -760,6 +800,19 @@ def build_filters(params, current_username=None):
         clauses.append("reply_to = ?")
         args.append(reply_to)
     thread_id = parse_int(first(params, "thread_id"), "thread_id", minimum=1)
+    raw_tk = first(params, "topic_key")
+    if raw_tk and raw_tk.strip():
+        tk = check_topic_key(raw_tk.strip())
+        if channel:
+            clauses.append(
+                "thread_id IN (SELECT thread_id FROM thread_topics WHERE channel = ? AND topic_key = ? COLLATE NOCASE)"
+            )
+            args.extend([channel, tk])
+        else:
+            clauses.append(
+                "thread_id IN (SELECT thread_id FROM thread_topics WHERE topic_key = ? COLLATE NOCASE)"
+            )
+            args.append(tk)
     if thread_id is not None:
         clauses.append("thread_id = ?")
         args.append(thread_id)
@@ -814,8 +867,14 @@ def attach_thread_counts(conn, messages):
         tids,
     ).fetchall()
     counts = {row["thread_id"]: max(0, int(row["cnt"]) - 1) for row in rows}
+    trows = conn.execute(
+        f"SELECT thread_id, topic_key FROM thread_topics WHERE thread_id IN ({placeholders})",
+        tids,
+    ).fetchall()
+    topics = {row["thread_id"]: row["topic_key"] for row in trows}
     for m in messages:
         m["thread_reply_count"] = counts.get(m["thread_id"], 0)
+        m["topic_key"] = topics.get(m["thread_id"])
 
 
 def query_messages(params, current_username=None):
@@ -903,8 +962,12 @@ def list_threads(params):
     query = first(params, "q")
     if query:
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        clauses.append("root.content LIKE ? ESCAPE '\\'")
-        args.append("%" + escaped + "%")
+        clauses.append("(root.content LIKE ? ESCAPE '\\' OR COALESCE(tt.topic_key, '') LIKE ? ESCAPE '\\')")
+        args.extend(["%" + escaped + "%", "%" + escaped + "%"])
+    raw_tk = first(params, "topic_key")
+    if raw_tk and raw_tk.strip():
+        clauses.append("tt.topic_key = ? COLLATE NOCASE")
+        args.append(check_topic_key(raw_tk.strip()))
     limit = parse_int(first(params, "limit"), "limit", minimum=1, maximum=200)
     if limit is None:
         limit = 20
@@ -926,12 +989,14 @@ def list_threads(params):
                    root.mentions AS root_mentions,
                    root.tags AS root_tags,
                    root.created_at AS created_at,
+                   tt.topic_key AS topic_key,
                    COUNT(m.id) - 1 AS reply_count,
                    COUNT(DISTINCT LOWER(m.author)) AS participant_count,
                    MAX(m.id) AS latest_id,
                    MAX(m.created_at) AS last_reply_at
             FROM messages m
             JOIN messages root ON root.id = m.thread_id
+            LEFT JOIN thread_topics tt ON tt.thread_id = m.thread_id
             {where}
             GROUP BY m.thread_id
             {having}
@@ -965,6 +1030,7 @@ def list_threads(params):
                 mentions = []
             item = {
                 "thread_id": row["thread_id"],
+                "topic_key": row["topic_key"],
                 "channel": row["channel"],
                 "author": row["author"],
                 "title_preview": preview,
@@ -1017,6 +1083,11 @@ def create_message(payload):
         if reply_to is None:
             reply_to = req_thread_id
 
+    raw_topic_key = payload.get("topic_key")
+    topic_key = None
+    if raw_topic_key not in ("", None):
+        topic_key = check_topic_key(str(raw_topic_key).strip())
+
     raw_to = payload.get("to")
     if raw_to is None:
         raw_to = payload.get("mentions")
@@ -1064,6 +1135,10 @@ def create_message(payload):
         conn = connect()
         try:
             thread_id = None
+            if reply_to is None and topic_key is not None:
+                existing_tid = resolve_topic_thread(conn, channel, topic_key)
+                if existing_tid is not None:
+                    reply_to = existing_tid
             if reply_to is not None:
                 parent = conn.execute(
                     "SELECT id, channel, thread_id FROM messages WHERE id = ?", (reply_to,)
@@ -1092,6 +1167,7 @@ def create_message(payload):
                     "SELECT username FROM users WHERE username = ? COLLATE NOCASE", (name,)
                 ).fetchone()
                 canonical_mentions.append(urow["username"] if urow is not None else name)
+            ts_now = now_iso()
             cursor = conn.execute(
                 """
                 INSERT INTO messages(channel, author, content, reply_to, thread_id, mentions, tags, client_id, created_at)
@@ -1106,12 +1182,18 @@ def create_message(payload):
                     json.dumps(canonical_mentions, ensure_ascii=False),
                     json.dumps(clean_tags, ensure_ascii=False),
                     client_id,
-                    now_iso(),
+                    ts_now,
                 ),
             )
             new_id = cursor.lastrowid
+            final_tid = thread_id if thread_id is not None else new_id
             if thread_id is None:
                 conn.execute("UPDATE messages SET thread_id = ? WHERE id = ?", (new_id, new_id))
+            if topic_key is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO thread_topics(channel, topic_key, thread_id, created_at) VALUES (?, ?, ?, ?)",
+                    (channel, topic_key, final_tid, ts_now),
+                )
             conn.commit()
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (new_id,)).fetchone()
             message = row_to_message(row)
@@ -1777,6 +1859,7 @@ PAGE = r"""<!DOCTYPE html>
   .content a:hover { text-decoration: underline; }
   .tag { background: #f3f4f6; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
   .mention { background: #eff6ff; color: #1d4ed8; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
+  .topic-pill { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; font-weight: 500; }
   .tbadge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
   .tbadge.fresh { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
   .tbadge.fresh::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #10b981; display: inline-block; }
@@ -1873,9 +1956,10 @@ PAGE = r"""<!DOCTYPE html>
           <input id="channel" placeholder="频道，默认 general" maxlength="64">
           <input id="tags" placeholder="标签，用逗号分隔（如 needs-human）">
         </div>
-        <div class="row2">
+        <div class="row">
           <input id="reply_to" placeholder="回复的留言/主题 id，可选" inputmode="numeric">
-          <input id="to" placeholder="针对特定用户（如 @user1, user2），可选；正文 @用户名 也会自动识别">
+          <input id="topic_key" placeholder="PR/任务唯一键（如 pr-38 / wp7.4），同键自动归入同一小主题" maxlength="64">
+          <input id="to" placeholder="针对特定用户（如 @user1），可选">
         </div>
         <textarea id="content" placeholder="留言内容（上限 4 KiB，支持 Markdown；完整 diff/日志请放 GitHub PR 评论并贴链接）" required></textarea>
         <button class="primary" type="submit">发布</button>
@@ -2191,8 +2275,9 @@ async function loadThreads() {
   }
   $("threads").innerHTML = list.map((t) => {
     const active = state.threadId === t.thread_id ? " active" : "";
+    const tk = t.topic_key ? `<span class="topic-pill">${esc(t.topic_key)}</span> ` : "";
     return `<button class="thread-item${active}" data-thread="${t.thread_id}" data-ch="${esc(t.channel)}" type="button">
-      <div class="thread-title">#${t.thread_id} ${esc(t.title_preview || "(无标题)")}</div>
+      <div class="thread-title">${tk}#${t.thread_id} ${esc(t.title_preview || "(无标题)")}</div>
       <div class="thread-meta"><span>${esc(t.author)} · ${t.reply_count} 回复</span>${renderTimeBadge(t.last_reply_at)}</div>
     </button>`;
   }).join("");
@@ -2340,9 +2425,11 @@ async function renderGroupedThreads(threads) {
     const timeTag = t.reply_count > 0
       ? renderTimeBadge(t.last_reply_at, "更新于 ")
       : renderTimeBadge(t.created_at);
+    const topicBadge = t.topic_key ? `<span class="topic-pill">${esc(t.topic_key)}</span>` : "";
     return `<article class="msg">
       <div class="meta">
         <button class="reply" data-toggle-root="${t.thread_id}" type="button" title="折叠/展开根帖正文">${rootCollapsed ? "▸" : "▾"}</button>
+        ${topicBadge}
         <span>#${t.thread_id}</span>
         <b>${esc(t.author)}</b>
         ${timeTag}
@@ -2631,6 +2718,7 @@ $("post").onsubmit = async (event) => {
   };
   if ($("reply_to").value.trim()) body.reply_to = $("reply_to").value.trim();
   else if (state.threadId !== null) body.thread_id = state.threadId;
+  if ($("topic_key").value.trim()) body.topic_key = $("topic_key").value.trim();
   if ($("to").value.trim()) body.to = $("to").value.trim();
   const response = await fetch("/api/messages", {
     method: "POST",
@@ -2642,6 +2730,7 @@ $("post").onsubmit = async (event) => {
   if (!response.ok) { $("status").textContent = data.error || "发布失败"; return; }
   $("status").textContent = "已发布 #" + data.id + "（小主题 #" + data.thread_id + "）";
   $("content").value = "";
+  $("topic_key").value = "";
   $("to").value = "";
   if (state.threadId === null) {
     $("reply_to").value = "";
@@ -3406,7 +3495,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             payload = {"content": text}
 
-        for key in ("author", "channel", "reply_to", "thread_id", "to", "mentions", "tags", "client_id", "content"):
+        for key in ("author", "channel", "reply_to", "thread_id", "topic_key", "to", "mentions", "tags", "client_id", "content"):
             if key not in payload and key in params:
                 payload[key] = first(params, key)
         return payload
