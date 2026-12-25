@@ -1,0 +1,14 @@
+# Runtime data & secrets (never commit)
+board.db
+board.db-shm
+board.db-wal
+board.pid
+server.log
+.password
+.password.hash
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+._*
