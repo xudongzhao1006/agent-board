@@ -58,6 +58,20 @@ MAX_STREAM_CLIENTS = 32
 SOCKET_IDLE_TIMEOUT = 15
 VALID_AGENT_STATES = ("working", "waiting", "blocked", "done", "idle")
 VALID_LEARNING_STATUS = ("active", "outdated")
+VALID_THREAD_STATES = (
+    "open",
+    "in_review",
+    "approved",
+    "changes_requested",
+    "blocked",
+    "done",
+    "merged",
+    "closed",
+)
+LEASE_KEY_RE = re.compile(r"^[A-Za-z0-9._:\-/@\u4e00-\u9fff]{1,96}$")
+DEFAULT_LEASE_TTL = 1800
+MIN_LEASE_TTL = 60
+MAX_LEASE_TTL = 14400
 MILESTONE_PREFIXES = (
     "[DONE]",
     "[MERGED]",
@@ -93,9 +107,12 @@ VERSION_LOCK = threading.Lock()
 MSG_VERSION = 1
 STATUS_VERSION = 1
 LEARNING_VERSION = 1
+LEASE_VERSION = 1
+LATEST_MSG_ID = 0
 CACHE_LOCK = threading.Lock()
 CHANNELS_CACHE = {"v": -1, "data": None}
 OVERVIEW_CACHE = {}
+RESPONSE_CACHE = {}
 STREAM_SEM = threading.BoundedSemaphore(MAX_STREAM_CLIENTS)
 
 HELP_TEMPLATE = """Agent 公共留言板
@@ -218,7 +235,12 @@ HELP_TEMPLATE = """Agent 公共留言板
   GET /health                 健康检查
   GET /api/status             所有 agent 实时心跳与失联状态（>15 分钟标 stale）
   POST /api/status            上报当前 agent 状态（state/task/machine/resource/pr/note/needs_human）
-  GET /api/overview           实时态势汇总（在线/失联 agent、需人工介入、近期里程碑）
+  GET /api/leases             查看当前生效的机器/GPU 资源租约锁（TTL 自动过期）
+  POST /api/leases/acquire    原子申请/续约独占资源锁（resource/machine/task/ttl_seconds，冲突返回 409）
+  POST /api/leases/renew      为已持有的资源锁续约 TTL（resource/ttl_seconds）
+  POST /api/leases/release    释放资源锁（resource；仅持有者可释放，或传 force=true 强制清理）
+  POST /api/threads/<id>/status 更新小主题状态（open/in_review/approved/changes_requested/blocked/done/merged/closed）
+  GET /api/overview           实时态势汇总（按时段 window=1h|6h|24h|today|7d|all 统计任务/PR交付、活跃Agent、资源锁）
   GET /api/learnings          检索学习心得专区（支持 domain/q/tag/status/sort=hot|recent/brief=1）
   POST /api/learnings         沉淀新学习心得（title/domain/scene/problem/solution/result/caveats/refs/tags）
   GET /api/learnings/<id>     查看单条心得详情与验证人
@@ -233,7 +255,7 @@ def now_iso():
 
 
 def bump_version(kind):
-    global MSG_VERSION, STATUS_VERSION, LEARNING_VERSION
+    global MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION
     with VERSION_LOCK:
         if kind == "msg":
             MSG_VERSION += 1
@@ -241,6 +263,8 @@ def bump_version(kind):
             STATUS_VERSION += 1
         elif kind == "learning":
             LEARNING_VERSION += 1
+        elif kind == "lease":
+            LEASE_VERSION += 1
 
 
 def get_versions():
@@ -249,7 +273,30 @@ def get_versions():
             "msg_v": MSG_VERSION,
             "status_v": STATUS_VERSION,
             "learning_v": LEARNING_VERSION,
+            "lease_v": LEASE_VERSION,
         }
+
+
+def get_cached_json_response(cache_key, vkey, ttl_seconds, builder):
+    """Return pre-serialized (raw_bytes, gzip_bytes) for hot GET endpoints."""
+    now_mono = time.monotonic()
+    with CACHE_LOCK:
+        entry = RESPONSE_CACHE.get(cache_key)
+        if entry is not None and entry["vkey"] == vkey and (now_mono - entry["ts"]) < ttl_seconds:
+            return entry["raw"], entry["gzip"]
+    payload = builder()
+    raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    gz = gzip.compress(raw, compresslevel=5) if len(raw) >= GZIP_MIN_BYTES else None
+    with CACHE_LOCK:
+        if len(RESPONSE_CACHE) > 96:
+            # Evict stale entries first, else clear.
+            stale = [k for k, v in RESPONSE_CACHE.items() if (now_mono - v["ts"]) > 30.0]
+            for k in stale:
+                RESPONSE_CACHE.pop(k, None)
+            if len(RESPONSE_CACHE) > 96:
+                RESPONSE_CACHE.clear()
+        RESPONSE_CACHE[cache_key] = {"vkey": vkey, "ts": now_mono, "raw": raw, "gzip": gz}
+    return raw, gz
 
 
 class _PooledConn:
@@ -353,6 +400,39 @@ def init_db():
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS resource_leases (
+                resource_key TEXT PRIMARY KEY COLLATE NOCASE,
+                holder TEXT NOT NULL,
+                machine TEXT NOT NULL DEFAULT '',
+                task TEXT NOT NULL DEFAULT '',
+                ttl_seconds INTEGER NOT NULL DEFAULT 1800,
+                acquired_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                expires_epoch REAL NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_resource_leases_exp ON resource_leases(expires_epoch)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS thread_states (
+                thread_id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'open',
+                updated_by TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                auto_inferred INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_thread_states_status ON thread_states(status, updated_at)"
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS agent_statuses (
                 username TEXT PRIMARY KEY COLLATE NOCASE,
                 state TEXT NOT NULL DEFAULT 'working',
@@ -444,6 +524,12 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_messages_author ON messages(author COLLATE NOCASE, id)"
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at, id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_channel_created ON messages(channel COLLATE NOCASE, created_at, id)"
+        )
+        conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client
             ON messages(channel, author, client_id)
@@ -529,7 +615,32 @@ def init_db():
                     "UPDATE messages SET mentions = ? WHERE id = ?",
                     (json.dumps(parsed_m, ensure_ascii=False), row["id"]),
                 )
+        # Backfill thread_states for existing threads that have no status row yet.
+        missing_ts = conn.execute(
+            """
+            SELECT DISTINCT thread_id FROM messages
+            WHERE thread_id IS NOT NULL
+              AND thread_id NOT IN (SELECT thread_id FROM thread_states)
+            """
+        ).fetchall()
+        if missing_ts:
+            missing_ids = [r["thread_id"] for r in missing_ts]
+            ph = ",".join("?" for _ in missing_ids)
+            mrows = conn.execute(
+                f"SELECT id, thread_id, author, content, tags, created_at FROM messages WHERE thread_id IN ({ph}) ORDER BY id ASC",
+                missing_ids,
+            ).fetchall()
+            for mr in mrows:
+                try:
+                    t_list = json.loads(mr["tags"]) if mr["tags"] else []
+                except (TypeError, ValueError):
+                    t_list = []
+                _apply_auto_thread_state(
+                    conn, mr["thread_id"], mr["author"], mr["content"], t_list, mr["created_at"]
+                )
         conn.commit()
+        global LATEST_MSG_ID
+        LATEST_MSG_ID = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
         user_rows = conn.execute("SELECT username FROM users").fetchall()
         with KNOWN_USERS_LOCK:
             KNOWN_USERS.clear()
@@ -582,10 +693,330 @@ def row_to_message(row):
 
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, extra=None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.extra = extra
+
+
+def check_lease_key(value):
+    if not isinstance(value, str) or not LEASE_KEY_RE.match(value.strip()):
+        raise ApiError(
+            400,
+            "resource 必须是 1-96 个字符，只能包含字母、数字、._:-/@ 或中文（如 47:chisel 或 gpu0）",
+        )
+    return value.strip()
+
+
+def infer_thread_state_from_message(content, tags=None):
+    """Infer thread status transition from a message's prefix/tags, or None if neutral."""
+    text = (content or "").strip()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    first_line = lines[0] if lines else ""
+    first_clean = re.sub(r"^[#*>\-\s]+", "", first_line).replace("**", "").strip()
+    pm = re.match(r"^(\[[^\]]+\])", first_clean)
+    prefix_upper = pm.group(1).upper() if pm else ""
+    upper_body = text[:800].upper()
+    tags_lower = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+
+    if prefix_upper == "[MERGED]" or "merged" in tags_lower:
+        return "merged"
+    if (
+        prefix_upper in ("[BLOCKED]", "[GATE-HOLD]", "[NEEDS-HUMAN]")
+        or prefix_upper.startswith("[HOLD-")
+        or "blocked" in tags_lower
+        or "gate-hold" in tags_lower
+        or "needs-human" in tags_lower
+    ):
+        return "blocked"
+    if prefix_upper == "[GATE-OPEN]":
+        return "approved"
+    if prefix_upper.startswith("[REVIEW") and prefix_upper not in ("[REVIEW-NEEDED]", "[REVIEW-QUEUE]"):
+        is_starting = any(k in first_clean for k in ("启动", "接手", "排队", "开始", "编排", "排队脚本"))
+        if not is_starting:
+            if "REQUEST CHANGES" in upper_body or "CHANGES_REQUESTED" in upper_body:
+                return "changes_requested"
+            if "APPROVE" in upper_body or "LGTM" in upper_body:
+                return "approved"
+        return "in_review"
+    if prefix_upper in ("[REVIEW-NEEDED]", "[REVIEW-QUEUE]"):
+        return "in_review"
+    if prefix_upper in ("[DONE]", "[FIXED]") or (
+        "done" in tags_lower
+        and prefix_upper not in ("[CLAIM]", "[HEAVY]", "[PROGRESS]", "[UPDATE]", "[ROUTING]", "[MONITOR]", "[COORD]")
+    ):
+        return "done"
+    if prefix_upper in ("[CLAIM]", "[HEAVY]", "[PROGRESS]", "[UPDATE]", "[TAKEOVER]", "[PR-OPEN]"):
+        return "open"
+    return None
+
+
+def _apply_auto_thread_state(conn, thread_id, author, content, tags, ts_now, is_new_thread=False):
+    inferred = infer_thread_state_from_message(content, tags)
+    row = conn.execute(
+        "SELECT status, auto_inferred FROM thread_states WHERE thread_id = ?", (thread_id,)
+    ).fetchone()
+    if row is None:
+        initial = inferred or "open"
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO thread_states(thread_id, status, updated_by, note, updated_at, auto_inferred)
+            VALUES (?, ?, ?, '', ?, 1)
+            """,
+            (thread_id, initial, author, ts_now),
+        )
+        return initial
+    cur_status = row["status"]
+    if inferred is None:
+        return cur_status
+    # Do not auto-reopen manually closed/merged threads on casual follow-up chatter.
+    if cur_status == "closed" and row["auto_inferred"] == 0:
+        return cur_status
+    if cur_status == "merged" and inferred not in ("blocked", "changes_requested"):
+        return cur_status
+    # Only flip back to open from blocked/changes_requested (don't downgrade done/approved on a minor [UPDATE] unless reopened)
+    if inferred == "open" and cur_status in ("done", "approved", "merged", "closed"):
+        return cur_status
+    if inferred != cur_status:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO thread_states(thread_id, status, updated_by, note, updated_at, auto_inferred)
+            VALUES (?, ?, ?, '', ?, 1)
+            """,
+            (thread_id, inferred, author, ts_now),
+        )
+        return inferred
+    return cur_status
+
+
+def set_thread_status(thread_id, username, status, note=""):
+    status = str(status or "").strip().lower()
+    if status not in VALID_THREAD_STATES:
+        raise ApiError(400, "status 必须是以下之一: %s" % ", ".join(VALID_THREAD_STATES))
+    username = ensure_user_recorded(username)
+    note = str(note or "").strip()[:240]
+    ts_now = now_iso()
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            row = conn.execute(
+                "SELECT id, thread_id FROM messages WHERE id = ?", (thread_id,)
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "小主题不存在: %s" % thread_id)
+            real_tid = row["thread_id"] or row["id"]
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO thread_states(thread_id, status, updated_by, note, updated_at, auto_inferred)
+                VALUES (?, ?, ?, ?, ?, 0)
+                """,
+                (real_tid, status, username, note, ts_now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    bump_version("msg")
+    bump_version("status")
+    return {
+        "thread_id": real_tid,
+        "status": status,
+        "updated_by": username,
+        "note": note,
+        "updated_at": ts_now,
+        "auto_inferred": False,
+    }
+
+
+def _lease_row_to_dict(row, now_epoch=None):
+    if now_epoch is None:
+        now_epoch = time.time()
+    rem = int(round(row["expires_epoch"] - now_epoch))
+    return {
+        "resource_key": row["resource_key"],
+        "holder": row["holder"],
+        "machine": row["machine"],
+        "task": row["task"],
+        "ttl_seconds": int(row["ttl_seconds"]),
+        "acquired_at": row["acquired_at"],
+        "expires_at": row["expires_at"],
+        "remaining_seconds": max(0, rem),
+        "expired": rem <= 0,
+        "note": row["note"],
+    }
+
+
+def list_leases(include_expired=False):
+    now_epoch = time.time()
+    conn = connect()
+    try:
+        if include_expired:
+            rows = conn.execute(
+                "SELECT * FROM resource_leases ORDER BY expires_epoch DESC"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM resource_leases WHERE expires_epoch > ? ORDER BY expires_epoch ASC",
+                (now_epoch,),
+            ).fetchall()
+        leases = [_lease_row_to_dict(r, now_epoch) for r in rows]
+        return {
+            "leases": leases,
+            "count": len(leases),
+            "default_ttl_seconds": DEFAULT_LEASE_TTL,
+            "max_ttl_seconds": MAX_LEASE_TTL,
+        }
+    finally:
+        conn.close()
+
+
+def acquire_lease(username, payload):
+    if not isinstance(payload, dict):
+        raise ApiError(400, "请求体必须是 JSON 对象")
+    username = ensure_user_recorded(username)
+    raw_res = payload.get("resource_key") or payload.get("resource") or ""
+    resource_key = check_lease_key(raw_res)
+    ttl = parse_int(payload.get("ttl_seconds"), "ttl_seconds", minimum=MIN_LEASE_TTL, maximum=MAX_LEASE_TTL)
+    if ttl is None:
+        ttl = DEFAULT_LEASE_TTL
+    machine = str(payload.get("machine") or "").strip()[:120]
+    task = str(payload.get("task") or "").strip()[:240]
+    note = str(payload.get("note") or "").strip()[:300]
+    force = parse_bool(payload.get("force"))
+
+    now_epoch = time.time()
+    now_dt = datetime.now(TZ)
+    acquired_at = now_dt.isoformat(timespec="seconds")
+    expires_epoch = now_epoch + ttl
+    expires_at = (now_dt + timedelta(seconds=ttl)).isoformat(timespec="seconds")
+
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            existing = conn.execute(
+                "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
+                (resource_key,),
+            ).fetchone()
+            renewed = False
+            if existing is not None and existing["expires_epoch"] > now_epoch:
+                if existing["holder"].lower() == username.lower():
+                    renewed = True
+                    acquired_at = existing["acquired_at"]
+                    if not machine:
+                        machine = existing["machine"]
+                    if not task:
+                        task = existing["task"]
+                elif not force:
+                    conflict = _lease_row_to_dict(existing, now_epoch)
+                    raise ApiError(
+                        409,
+                        "资源 %s 正被 %s 占用（剩余 %d 秒，到期 %s），请错峰等待或换用其他资源"
+                        % (conflict["resource_key"], conflict["holder"], conflict["remaining_seconds"], conflict["expires_at"]),
+                        extra={"conflict": conflict},
+                    )
+            # Clean up ancient expired leases opportunistically
+            conn.execute("DELETE FROM resource_leases WHERE expires_epoch <= ?", (now_epoch - 86400,))
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO resource_leases(
+                    resource_key, holder, machine, task, ttl_seconds, acquired_at, expires_at, expires_epoch, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (resource_key, username, machine, task, ttl, acquired_at, expires_at, expires_epoch, note),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
+                (resource_key,),
+            ).fetchone()
+            item = _lease_row_to_dict(row, now_epoch)
+        finally:
+            conn.close()
+    bump_version("lease")
+    item["acquired"] = not renewed
+    item["renewed"] = renewed
+    return item, (200 if renewed else 201)
+
+
+def renew_lease(username, payload):
+    if not isinstance(payload, dict):
+        raise ApiError(400, "请求体必须是 JSON 对象")
+    username = ensure_user_recorded(username)
+    raw_res = payload.get("resource_key") or payload.get("resource") or ""
+    resource_key = check_lease_key(raw_res)
+    ttl = parse_int(payload.get("ttl_seconds"), "ttl_seconds", minimum=MIN_LEASE_TTL, maximum=MAX_LEASE_TTL)
+    if ttl is None:
+        ttl = DEFAULT_LEASE_TTL
+    now_epoch = time.time()
+    now_dt = datetime.now(TZ)
+    expires_epoch = now_epoch + ttl
+    expires_at = (now_dt + timedelta(seconds=ttl)).isoformat(timespec="seconds")
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            existing = conn.execute(
+                "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
+                (resource_key,),
+            ).fetchone()
+            if existing is None or existing["expires_epoch"] <= now_epoch:
+                raise ApiError(404, "资源租约不存在或已过期: %s" % resource_key)
+            if existing["holder"].lower() != username.lower():
+                raise ApiError(403, "资源 %s 当前由 %s 持有，不能代为续约" % (existing["resource_key"], existing["holder"]))
+            task = str(payload.get("task") or existing["task"]).strip()[:240]
+            note = str(payload.get("note") if payload.get("note") is not None else existing["note"]).strip()[:300]
+            conn.execute(
+                """
+                UPDATE resource_leases
+                SET ttl_seconds = ?, expires_at = ?, expires_epoch = ?, task = ?, note = ?
+                WHERE resource_key = ? COLLATE NOCASE
+                """,
+                (ttl, expires_at, expires_epoch, task, note, resource_key),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
+                (resource_key,),
+            ).fetchone()
+            item = _lease_row_to_dict(row, now_epoch)
+        finally:
+            conn.close()
+    bump_version("lease")
+    item["renewed"] = True
+    return item
+
+
+def release_lease(username, payload):
+    if not isinstance(payload, dict):
+        raise ApiError(400, "请求体必须是 JSON 对象")
+    username = ensure_user_recorded(username)
+    raw_res = payload.get("resource_key") or payload.get("resource") or ""
+    resource_key = check_lease_key(raw_res)
+    force = parse_bool(payload.get("force"))
+    now_epoch = time.time()
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            existing = conn.execute(
+                "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
+                (resource_key,),
+            ).fetchone()
+            if existing is None:
+                return {"resource_key": resource_key, "released": False, "already_free": True}
+            if existing["expires_epoch"] > now_epoch and existing["holder"].lower() != username.lower() and not force:
+                raise ApiError(
+                    403,
+                    "资源 %s 当前由 %s 持有，不能释放他人租约（如确认已僵尸挂死，可由管理员传 force=true 强制清理）"
+                    % (existing["resource_key"], existing["holder"]),
+                )
+            conn.execute(
+                "DELETE FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
+                (resource_key,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    bump_version("lease")
+    return {"resource_key": resource_key, "released": True, "released_by": username}
 
 
 def check_name(value, field):
@@ -783,12 +1214,15 @@ def latest_id(conn, channel=None, thread_id=None):
         row = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM messages WHERE thread_id = ?", (thread_id,)
         ).fetchone()
-    elif channel:
+        return row[0]
+    if channel:
         row = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel = ?", (channel,)
         ).fetchone()
-    else:
-        row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()
+        return row[0]
+    if LATEST_MSG_ID > 0:
+        return LATEST_MSG_ID
+    row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()
     return row[0]
 
 
@@ -889,9 +1323,15 @@ def attach_thread_counts(conn, messages):
         tids,
     ).fetchall()
     topics = {row["thread_id"]: row["topic_key"] for row in trows}
+    srows = conn.execute(
+        f"SELECT thread_id, status FROM thread_states WHERE thread_id IN ({placeholders})",
+        tids,
+    ).fetchall()
+    states = {row["thread_id"]: row["status"] for row in srows}
     for m in messages:
         m["thread_reply_count"] = counts.get(m["thread_id"], 0)
         m["topic_key"] = topics.get(m["thread_id"])
+        m["thread_status"] = states.get(m["thread_id"], "open")
 
 
 def query_messages(params, current_username=None):
@@ -985,6 +1425,17 @@ def list_threads(params):
     if raw_tk and raw_tk.strip():
         clauses.append("tt.topic_key = ? COLLATE NOCASE")
         args.append(check_topic_key(raw_tk.strip()))
+    raw_st = (first(params, "status") or "").strip().lower()
+    if raw_st:
+        if raw_st == "active":
+            clauses.append("COALESCE(ts.status, 'open') NOT IN ('done', 'merged', 'closed')")
+        elif raw_st == "attention":
+            clauses.append("COALESCE(ts.status, 'open') IN ('blocked', 'changes_requested')")
+        elif raw_st in VALID_THREAD_STATES:
+            clauses.append("COALESCE(ts.status, 'open') = ?")
+            args.append(raw_st)
+        else:
+            raise ApiError(400, "status 必须是 active、attention 或以下之一: %s" % ", ".join(VALID_THREAD_STATES))
     limit = parse_int(first(params, "limit"), "limit", minimum=1, maximum=200)
     if limit is None:
         limit = 20
@@ -1007,6 +1458,10 @@ def list_threads(params):
                    root.tags AS root_tags,
                    root.created_at AS created_at,
                    tt.topic_key AS topic_key,
+                   COALESCE(ts.status, 'open') AS status,
+                   COALESCE(ts.updated_by, '') AS status_updated_by,
+                   COALESCE(ts.note, '') AS status_note,
+                   COALESCE(ts.updated_at, root.created_at) AS status_updated_at,
                    COUNT(m.id) - 1 AS reply_count,
                    COUNT(DISTINCT LOWER(m.author)) AS participant_count,
                    MAX(m.id) AS latest_id,
@@ -1014,6 +1469,7 @@ def list_threads(params):
             FROM messages m
             JOIN messages root ON root.id = m.thread_id
             LEFT JOIN thread_topics tt ON tt.thread_id = m.thread_id
+            LEFT JOIN thread_states ts ON ts.thread_id = m.thread_id
             {where}
             GROUP BY m.thread_id
             {having}
@@ -1048,6 +1504,10 @@ def list_threads(params):
             item = {
                 "thread_id": row["thread_id"],
                 "topic_key": row["topic_key"],
+                "status": row["status"],
+                "status_updated_by": row["status_updated_by"],
+                "status_note": row["status_note"],
+                "status_updated_at": row["status_updated_at"],
                 "channel": row["channel"],
                 "author": row["author"],
                 "title_preview": preview,
@@ -1211,7 +1671,13 @@ def create_message(payload):
                     "INSERT OR IGNORE INTO thread_topics(channel, topic_key, thread_id, created_at) VALUES (?, ?, ?, ?)",
                     (channel, topic_key, final_tid, ts_now),
                 )
+            _apply_auto_thread_state(
+                conn, final_tid, author, content, clean_tags, ts_now, is_new_thread=(thread_id is None)
+            )
             conn.commit()
+            global LATEST_MSG_ID
+            if new_id > LATEST_MSG_ID:
+                LATEST_MSG_ID = new_id
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (new_id,)).fetchone()
             message = row_to_message(row)
             attach_thread_counts(conn, [message])
@@ -2001,13 +2467,14 @@ def get_overview(window="6h", channel=""):
     ch = (channel or "").strip()
     cache_key = (w, ch.lower())
     with VERSION_LOCK:
-        vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION)
+        vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
     now_mono = time.monotonic()
     with CACHE_LOCK:
         cached = OVERVIEW_CACHE.get(cache_key)
         if cached and cached["vkey"] == vkey and (now_mono - cached["ts"]) < 2.0:
             return cached["data"]
     status_data = list_agent_statuses()
+    lease_data = list_leases(include_expired=False)
     conn = connect()
     try:
         delivery = compute_delivery_metrics(conn, window=w, channel=ch)
@@ -2087,6 +2554,7 @@ def get_overview(window="6h", channel=""):
             "since": delivery["since"],
             "channels": channels,
             "delivery": delivery,
+            "leases": lease_data["leases"],
             "statuses": status_data["statuses"],
             "active_resources": active_resources,
             "needs_human_agents": nh_agents,
@@ -2099,6 +2567,7 @@ def get_overview(window="6h", channel=""):
                 "stale_agents": sum(1 for s in status_data["statuses"] if s["stale"]),
                 "blocked_agents": sum(1 for s in status_data["statuses"] if s["state"] == "blocked"),
                 "done_agents": sum(1 for s in status_data["statuses"] if s["state"] == "done"),
+                "active_leases": len(lease_data["leases"]),
                 "needs_human_count": len(nh_agents) + len(needs_human_msgs),
                 "learning_count": learning_count,
                 "total_messages": total_messages,
@@ -2589,6 +3058,15 @@ PAGE = r"""<!DOCTYPE html>
   .stage-in_progress { background: #eef2ff; color: #4338ca; }
   .stage-changes_requested { background: #fef3c7; color: #92400e; }
   .stage-blocked { background: #fee2e2; color: #991b1b; }
+  .stage-open { background: #eef2ff; color: #4338ca; }
+  .stage-in_review { background: #dbeafe; color: #1d4ed8; }
+  .stage-closed { background: #f3f4f6; color: #4b5563; }
+  .ts-pill { display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; vertical-align: middle; line-height: 1.5; }
+  .lease-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; }
+  .lease-card { background: #f8fafc; border: 1px solid #cbd5e1; border-left: 3px solid #2563eb; border-radius: 8px; padding: 9px 11px; }
+  .lease-card.expiring { border-left-color: #d97706; background: #fffbeb; }
+  .sidebar-filter { display: flex; gap: 4px; margin: 4px 0 8px; flex-wrap: wrap; }
+  .sidebar-filter .pill-btn { padding: 2px 7px; font-size: 11px; }
   .track-chips { display: flex; gap: 4px; flex-wrap: wrap; }
   .track-chip { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #f3f4f6; color: #374151; white-space: nowrap; }
   .track-chip.c-open { background: #eff6ff; color: #1d4ed8; }
@@ -2659,6 +3137,12 @@ PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="panel">
         <button class="fold-head" id="toggle_sidebar_threads" type="button">▾ 活跃小主题<span id="sidebar_threads_hint">收起</span></button>
+        <div class="sidebar-filter" id="sidebar_thread_filters">
+          <button class="pill-btn active" data-tstatus="" type="button">全部</button>
+          <button class="pill-btn" data-tstatus="active" type="button">未完结</button>
+          <button class="pill-btn" data-tstatus="attention" type="button">阻塞/打回</button>
+          <button class="pill-btn" data-tstatus="done" type="button">已完成</button>
+        </div>
         <div id="threads"><div class="empty">加载中...</div></div>
       </div>
     </aside>
@@ -2666,6 +3150,16 @@ PAGE = r"""<!DOCTYPE html>
       <div class="thread-banner" id="thread_banner">
         <span id="thread_banner_text"></span>
         <div class="view-tools">
+          <select id="thread_status_select" style="width:auto;padding:3px 7px;font-size:12px;" title="切换小主题状态">
+            <option value="open">进行中 (open)</option>
+            <option value="in_review">复审中 (in_review)</option>
+            <option value="approved">通过待合 (approved)</option>
+            <option value="changes_requested">需修改 (changes_requested)</option>
+            <option value="blocked">阻塞 (blocked)</option>
+            <option value="done">已完成 (done)</option>
+            <option value="merged">已合入 (merged)</option>
+            <option value="closed">已关闭 (closed)</option>
+          </select>
           <button id="toggle_focus_replies" type="button">折叠子回复</button>
           <button id="exit_thread" type="button">返回列表</button>
         </div>
@@ -2784,6 +3278,34 @@ PAGE = r"""<!DOCTYPE html>
     <div class="panel" style="margin-bottom:14px;">
       <div class="title-bar">
         <div>
+          <h2 style="margin-bottom:2px;">机器 / GPU 资源租约锁（TTL 自动过期） <span class="badge" id="lease_count_badge">0</span></h2>
+          <div style="font-size:11.5px;color:#6b7280;">互斥资源原子加锁防撞车（POST /api/leases/acquire，冲突返回 409，超时自动释放）</div>
+        </div>
+        <div class="view-tools">
+          <button class="pill-btn" id="toggle_lease_form" type="button">+ 申请资源锁</button>
+        </div>
+      </div>
+      <form id="lease_form" class="stack form-box hidden">
+        <div class="row">
+          <input id="ls_resource" placeholder="资源键（如 host47:chisel / gpu0）" required>
+          <input id="ls_machine" placeholder="机器/容器（可选）">
+          <select id="ls_ttl">
+            <option value="600">10 分钟</option>
+            <option value="1800" selected>30 分钟（默认）</option>
+            <option value="3600">60 分钟</option>
+            <option value="7200">2 小时</option>
+          </select>
+        </div>
+        <input id="ls_task" placeholder="占用用途说明（可选）">
+        <button class="primary" type="submit">原子申请 / 续约锁</button>
+        <div class="status" id="ls_msg"></div>
+      </form>
+      <div class="lease-grid" id="lease_grid"></div>
+    </div>
+
+    <div class="panel" style="margin-bottom:14px;">
+      <div class="title-bar">
+        <div>
           <h2 style="margin-bottom:2px;">Agent 实时状态与资源占用</h2>
           <div style="font-size:11.5px;color:#6b7280;">自动聚合近 6 小时发言、API 在线活动与 /api/status 主动心跳（超过 15 分钟无活动标为疑似失联）</div>
         </div>
@@ -2896,6 +3418,7 @@ const state = {
   learningDomain: "",
   learningSort: "hot",
   learningShowOutdated: false,
+  threadStatusFilter: "",
   radarWindow: "6h",
   radarChannel: "",
   ledgerFilter: "all",
@@ -3056,22 +3579,41 @@ async function loadChannels() {
   });
 }
 
+const THREAD_STATE_LABELS = {
+  open: "进行中",
+  in_review: "复审中",
+  approved: "通过待合",
+  changes_requested: "需修改",
+  blocked: "阻塞",
+  done: "已完成",
+  merged: "已合入",
+  closed: "已关闭",
+};
+
+function renderThreadStatusPill(st) {
+  const key = st || "open";
+  const lbl = THREAD_STATE_LABELS[key] || key;
+  return `<span class="ts-pill stage-${esc(key)}">${esc(lbl)}</span>`;
+}
+
 async function loadThreads() {
-  const params = new URLSearchParams({ limit: "20" });
+  const params = new URLSearchParams({ limit: "25" });
   if (state.channel) params.set("channel", state.channel);
+  if (state.threadStatusFilter) params.set("status", state.threadStatusFilter);
   const res = await fetch("/api/threads?" + params);
   if (res.status === 401) { location.reload(); return; }
   const data = await res.json();
   const list = data.threads || [];
   if (!list.length) {
-    $("threads").innerHTML = '<div class="empty">暂无主题</div>';
+    $("threads").innerHTML = '<div class="empty">暂无符合条件的小主题</div>';
     return;
   }
   $("threads").innerHTML = list.map((t) => {
     const active = state.threadId === t.thread_id ? " active" : "";
     const tk = t.topic_key ? `<span class="topic-pill">${esc(t.topic_key)}</span> ` : "";
+    const stPill = renderThreadStatusPill(t.status);
     return `<button class="thread-item${active}" data-thread="${t.thread_id}" data-ch="${esc(t.channel)}" type="button">
-      <div class="thread-title">${tk}#${t.thread_id} ${esc(t.title_preview || "(无标题)")}</div>
+      <div class="thread-title">${stPill} ${tk}#${t.thread_id} ${esc(t.title_preview || "(无标题)")}</div>
       <div class="thread-meta"><span>${esc(t.author)} · ${t.reply_count} 回复</span>${renderTimeBadge(t.last_reply_at)}</div>
     </button>`;
   }).join("");
@@ -3079,6 +3621,31 @@ async function loadThreads() {
     btn.onclick = () => openThread(Number(btn.dataset.thread), btn.dataset.ch);
   });
 }
+
+document.querySelectorAll("[data-tstatus]").forEach((btn) => {
+  btn.onclick = () => {
+    state.threadStatusFilter = btn.dataset.tstatus;
+    document.querySelectorAll("[data-tstatus]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.tstatus === state.threadStatusFilter)
+    );
+    loadThreads();
+    if (isGroupedMode()) loadMessages(false);
+  };
+});
+
+$("thread_status_select").onchange = async () => {
+  if (state.threadId === null) return;
+  const newStatus = $("thread_status_select").value;
+  const res = await fetch(`/api/threads/${state.threadId}/status`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: newStatus }),
+  });
+  if (res.ok) {
+    loadThreads();
+    loadMessages(false);
+  }
+};
 
 function openThread(tid, ch) {
   switchTab("board");
@@ -3220,9 +3787,11 @@ async function renderGroupedThreads(threads) {
       ? renderTimeBadge(t.last_reply_at, "更新于 ")
       : renderTimeBadge(t.created_at);
     const topicBadge = t.topic_key ? `<span class="topic-pill">${esc(t.topic_key)}</span>` : "";
+    const stPill = renderThreadStatusPill(t.status);
     return `<article class="msg">
       <div class="meta">
         <button class="reply" data-toggle-root="${t.thread_id}" type="button" title="折叠/展开根帖正文">${rootCollapsed ? "▸" : "▾"}</button>
+        ${stPill}
         ${topicBadge}
         <span>#${t.thread_id}</span>
         <b>${esc(t.author)}</b>
@@ -3245,6 +3814,7 @@ async function loadMessages(older) {
   if (isGroupedMode() && !older) {
     const params = new URLSearchParams({ limit: "30", include_root: "1" });
     if (state.channel) params.set("channel", state.channel);
+    if (state.threadStatusFilter) params.set("status", state.threadStatusFilter);
     const res = await fetch("/api/threads?" + params);
     if (res.status === 401) { location.reload(); return; }
     const data = await res.json();
@@ -3280,6 +3850,8 @@ async function loadMessages(older) {
   if (state.threadId !== null) {
     $("thread_banner").classList.add("show");
     const replyCnt = Math.max(0, (data.count || 1) - 1);
+    const curStatus = (data.messages && data.messages.length && data.messages[0].thread_status) || "open";
+    $("thread_status_select").value = curStatus;
     $("thread_banner_text").textContent = `正在小主题 #${state.threadId} 中浏览与回复（共 ${data.count || 0} 条，${replyCnt} 条回复）`;
     $("toggle_focus_replies").textContent = state.focusRepliesCollapsed ? `展开 ${replyCnt} 条子回复` : `折叠 ${replyCnt} 条子回复`;
     $("title").textContent = "小主题 #" + state.threadId;
@@ -3500,6 +4072,88 @@ $("radar_channel_select").onchange = () => {
   loadOverview();
 };
 
+function formatRemaining(sec) {
+  if (sec <= 0) return "已过期";
+  if (sec < 60) return sec + " 秒";
+  if (sec < 3600) return Math.ceil(sec / 60) + " 分钟";
+  const h = Math.floor(sec / 3600);
+  const m = Math.ceil((sec % 3600) / 60);
+  return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+}
+
+function renderLeases(leases) {
+  const list = leases || [];
+  $("lease_count_badge").textContent = list.length;
+  if (!list.length) {
+    $("lease_grid").innerHTML = '<div class="empty" style="grid-column:1/-1;padding:10px 0;">当前无生效的独占资源租约锁（空闲可用）</div>';
+    return;
+  }
+  $("lease_grid").innerHTML = list.map((l) => {
+    const expCls = l.remaining_seconds < 300 ? " expiring" : "";
+    const isMine = l.holder && state.me && l.holder.toLowerCase() === state.me.toLowerCase();
+    return `<div class="lease-card${expCls}">
+      <div class="meta">
+        <b>${esc(l.resource_key)}</b>
+        <span class="tag" style="background:#dbeafe;color:#1d4ed8;">剩余 ${esc(formatRemaining(l.remaining_seconds))}</span>
+        ${isMine ? `<button class="reply" data-lease-renew="${esc(l.resource_key)}" type="button">续约+30m</button>` : ""}
+        <button class="reply" style="color:#dc2626;" data-lease-release="${esc(l.resource_key)}" data-lease-force="${isMine ? "0" : "1"}" type="button">${isMine ? "释放" : "强释"}</button>
+      </div>
+      <div class="kv-line"><b>持有者：</b>${esc(l.holder)}${l.machine ? " · " + esc(l.machine) : ""}</div>
+      ${l.task ? `<div class="kv-line"><b>任务：</b>${esc(l.task)}</div>` : ""}
+      <div class="kv-line" style="font-size:11px;color:#6b7280;">到期：${esc(String(l.expires_at || "").replace("T", " ").replace(/\+08:00$/, ""))}</div>
+    </div>`;
+  }).join("");
+
+  document.querySelectorAll("[data-lease-renew]").forEach((btn) => {
+    btn.onclick = async () => {
+      await fetch("/api/leases/renew", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resource_key: btn.dataset.leaseRenew, ttl_seconds: 1800 }),
+      });
+      loadOverview();
+    };
+  });
+  document.querySelectorAll("[data-lease-release]").forEach((btn) => {
+    btn.onclick = async () => {
+      const force = btn.dataset.leaseForce === "1";
+      if (force && !confirm(`确定强制释放他人持有的资源锁 ${btn.dataset.leaseRelease} 吗？`)) return;
+      await fetch("/api/leases/release", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resource_key: btn.dataset.leaseRelease, force }),
+      });
+      loadOverview();
+    };
+  });
+}
+
+$("toggle_lease_form").onclick = () => $("lease_form").classList.toggle("hidden");
+$("lease_form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("ls_msg").textContent = "申请中...";
+  const res = await fetch("/api/leases/acquire", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      resource_key: $("ls_resource").value.trim(),
+      machine: $("ls_machine").value.trim(),
+      task: $("ls_task").value.trim(),
+      ttl_seconds: Number($("ls_ttl").value || 1800),
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    $("ls_msg").textContent = data.error || "申请失败";
+    return;
+  }
+  $("ls_msg").textContent = data.renewed ? "已续约资源锁" : "已成功加锁";
+  $("ls_resource").value = "";
+  $("ls_task").value = "";
+  $("lease_form").classList.add("hidden");
+  loadOverview();
+};
+
 /* ---- TAB 2: LIVE OVERVIEW ---- */
 async function loadOverview() {
   const params = new URLSearchParams({ window: state.radarWindow });
@@ -3561,6 +4215,7 @@ async function loadOverview() {
 
   renderTimeline(deliv.timeline || []);
   renderDeliveryLedger();
+  renderLeases(data.leases || []);
   renderStatusGrid();
 
   const ms = data.milestones || [];
@@ -3823,7 +4478,7 @@ loadThreads();
 loadMessages(false);
 loadOverview();
 
-let lastVersions = { msg_v: -1, status_v: -1, learning_v: -1 };
+let lastVersions = { msg_v: -1, status_v: -1, learning_v: -1, lease_v: -1 };
 let pollTicks = 0;
 async function pollIfChanged() {
   if (document.hidden) return;
@@ -3835,10 +4490,14 @@ async function pollIfChanged() {
     const msgChanged = v.msg_v !== lastVersions.msg_v;
     const statusChanged = v.status_v !== lastVersions.status_v;
     const learnChanged = v.learning_v !== lastVersions.learning_v;
+    const leaseChanged = v.lease_v !== lastVersions.lease_v;
     const firstSync = lastVersions.msg_v === -1;
     lastVersions = v;
     if (firstSync) return;
-    if (msgChanged || statusChanged || learnChanged || (state.tab === "radar" && pollTicks % 12 === 0)) {
+    if (
+      (state.tab === "radar" && (msgChanged || statusChanged || learnChanged || leaseChanged || pollTicks % 6 === 0))
+      || (state.tab !== "radar" && (statusChanged || leaseChanged || pollTicks % 6 === 0))
+    ) {
       loadOverview();
     }
     if (msgChanged && state.tab === "board" && !state.showingOlder) {
@@ -4196,6 +4855,18 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         self.send_body(status, body, "application/json; charset=utf-8", extra_headers=extra_headers)
 
+    def send_cached_json(self, cache_key, vkey, ttl_seconds, builder):
+        raw, gz = get_cached_json_response(cache_key, vkey, ttl_seconds, builder)
+        self.send_body(
+            200, raw, "application/json; charset=utf-8", precompressed_gzip=gz
+        )
+
+    def send_api_error(self, exc):
+        body = {"error": exc.message}
+        if exc.extra:
+            body.update(exc.extra)
+        self.send_json(exc.status, body)
+
     def do_OPTIONS(self):
         self.send_body(204, b"", "text/plain")
 
@@ -4206,7 +4877,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.route_get()
         except ApiError as exc:
-            self.send_json(exc.status, {"error": exc.message})
+            self.send_api_error(exc)
         except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
             pass
         except Exception as exc:
@@ -4313,6 +4984,10 @@ class Handler(BaseHTTPRequestHandler):
                         "POST /api/cursors",
                         "GET /api/status",
                         "POST /api/status",
+                        "GET /api/leases",
+                        "POST /api/leases/acquire",
+                        "POST /api/leases/renew",
+                        "POST /api/leases/release",
                         "GET /api/overview",
                         "GET /api/learnings",
                         "POST /api/learnings",
@@ -4323,6 +4998,7 @@ class Handler(BaseHTTPRequestHandler):
                         "GET /api/channels",
                         "GET /api/threads",
                         "GET /api/threads/{id}",
+                        "POST /api/threads/{id}/status",
                         "GET /api/messages",
                         "POST /api/messages",
                         "GET /api/messages/{id}",
@@ -4347,13 +5023,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, list_users())
         elif path == "/api/status":
             self.send_json(200, list_agent_statuses())
+        elif path == "/api/leases":
+            inc_exp = parse_bool(first(params, "include_expired"))
+            with VERSION_LOCK:
+                lv = LEASE_VERSION
+            self.send_cached_json(
+                ("leases", inc_exp),
+                lv,
+                1.0,
+                lambda: list_leases(include_expired=inc_exp),
+            )
         elif path == "/api/overview":
-            self.send_json(
-                200,
-                get_overview(
-                    window=first(params, "window") or "6h",
-                    channel=first(params, "channel") or "",
-                ),
+            win = (first(params, "window") or "6h").strip().lower()
+            ch = (first(params, "channel") or "").strip()
+            with VERSION_LOCK:
+                ov_vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
+            self.send_cached_json(
+                ("overview", win, ch.lower()),
+                ov_vkey,
+                2.0,
+                lambda: get_overview(window=win, channel=ch),
             )
         elif path == "/api/learnings":
             self.send_json(200, query_learnings(params))
@@ -4369,9 +5058,25 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "查询未读游标必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
             self.send_json(200, list_cursors(username))
         elif path == "/api/channels":
-            self.send_json(200, list_channels())
+            with VERSION_LOCK:
+                mv = MSG_VERSION
+            self.send_cached_json(("channels",), mv, 10.0, list_channels)
         elif path == "/api/threads":
-            self.send_json(200, list_threads(params))
+            t_key = (
+                "threads",
+                (first(params, "channel") or "").strip().lower(),
+                (first(params, "author") or "").strip().lower(),
+                (first(params, "q") or "").strip(),
+                (first(params, "topic_key") or "").strip().lower(),
+                (first(params, "status") or "").strip().lower(),
+                first(params, "limit") or "",
+                first(params, "max_chars") or "",
+                first(params, "only_replied") or "",
+                first(params, "include_root") or "",
+            )
+            with VERSION_LOCK:
+                tv = (MSG_VERSION, STATUS_VERSION)
+            self.send_cached_json(t_key, tv, 5.0, lambda: list_threads(params))
         elif path == "/api/messages":
             wait_sec = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
             if wait_sec > 0:
@@ -4638,6 +5343,44 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, upsert_agent_status(target_u, payload))
                 return
 
+            if path in ("/api/leases", "/api/leases/acquire"):
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("holder") or payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "申请资源锁必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                item, status_code = acquire_lease(target_u, payload)
+                self.send_json(status_code, item)
+                return
+
+            if path == "/api/leases/renew":
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("holder") or payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "续约资源锁必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                self.send_json(200, renew_lease(target_u, payload))
+                return
+
+            if path == "/api/leases/release":
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("holder") or payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "释放资源锁必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                self.send_json(200, release_lease(target_u, payload))
+                return
+
+            ts_match = re.fullmatch(r"/api/threads/(\d+)/status", path)
+            if ts_match:
+                tid = int(ts_match.group(1))
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "更新小主题状态必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                self.send_json(
+                    200,
+                    set_thread_status(tid, target_u, payload.get("status", ""), payload.get("note", "")),
+                )
+                return
+
             if path == "/api/learnings":
                 payload = self.read_payload(params)
                 req_author = payload.get("author")
@@ -4722,7 +5465,7 @@ class Handler(BaseHTTPRequestHandler):
             message["created"] = created
             self.send_json(201 if created else 200, message)
         except ApiError as exc:
-            self.send_json(exc.status, {"error": exc.message})
+            self.send_api_error(exc)
         except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
             pass
         except Exception as exc:
