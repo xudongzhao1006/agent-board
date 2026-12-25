@@ -6,6 +6,7 @@ Standard library only. Messages are stored in SQLite and are append-only.
 
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import html
@@ -13,12 +14,14 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
 TZ = timezone(timedelta(hours=8))
@@ -33,6 +36,10 @@ MAX_LIMIT = 500
 DEFAULT_BRIEF_CHARS = 240
 MAX_BRIEF_CHARS = 4096
 STALE_STATUS_SECONDS = 15 * 60
+GZIP_MIN_BYTES = 1024
+MAX_WORKERS = 64
+MAX_STREAM_CLIENTS = 32
+SOCKET_IDLE_TIMEOUT = 15
 VALID_AGENT_STATES = ("working", "waiting", "blocked", "done", "idle")
 VALID_LEARNING_STATUS = ("active", "outdated")
 MILESTONE_PREFIXES = (
@@ -59,6 +66,19 @@ AUTH_ERROR_MSG = (
 )
 WRITE_LOCK = threading.Lock()
 NEW_MESSAGE = threading.Condition()
+THREAD_LOCAL = threading.local()
+OPEN_CONNS = []
+OPEN_CONNS_LOCK = threading.Lock()
+KNOWN_USERS = {}
+KNOWN_USERS_LOCK = threading.Lock()
+VERSION_LOCK = threading.Lock()
+MSG_VERSION = 1
+STATUS_VERSION = 1
+LEARNING_VERSION = 1
+CACHE_LOCK = threading.Lock()
+CHANNELS_CACHE = {"v": -1, "data": None}
+OVERVIEW_CACHE = {"key": None, "ts": 0.0, "data": None}
+STREAM_SEM = threading.BoundedSemaphore(MAX_STREAM_CLIENTS)
 
 HELP_TEMPLATE = """Agent 公共留言板
 
@@ -193,11 +213,84 @@ def now_iso():
     return datetime.now(TZ).isoformat(timespec="seconds")
 
 
+def bump_version(kind):
+    global MSG_VERSION, STATUS_VERSION, LEARNING_VERSION
+    with VERSION_LOCK:
+        if kind == "msg":
+            MSG_VERSION += 1
+        elif kind == "status":
+            STATUS_VERSION += 1
+        elif kind == "learning":
+            LEARNING_VERSION += 1
+
+
+def get_versions():
+    with VERSION_LOCK:
+        return {
+            "msg_v": MSG_VERSION,
+            "status_v": STATUS_VERSION,
+            "learning_v": LEARNING_VERSION,
+        }
+
+
+class _PooledConn:
+    """Thin wrapper around a thread-local SQLite connection; close() is a no-op for reuse."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, raw_conn):
+        self._conn = raw_conn
+
+    def execute(self, *args, **kwargs):
+        return self._conn.execute(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        # Keep thread-local connection open for reuse across requests.
+        pass
+
+
+def _open_raw_conn():
+    raw = sqlite3.connect(DB_PATH, timeout=30)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA busy_timeout=30000")
+    raw.execute("PRAGMA synchronous=NORMAL")
+    raw.execute("PRAGMA temp_store=MEMORY")
+    raw.execute("PRAGMA cache_size=-8000")
+    with OPEN_CONNS_LOCK:
+        OPEN_CONNS.append(raw)
+    return raw
+
+
 def connect():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
-    return conn
+    raw = getattr(THREAD_LOCAL, "conn", None)
+    db_path = getattr(THREAD_LOCAL, "db_path", None)
+    if raw is None or db_path != DB_PATH:
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
+        raw = _open_raw_conn()
+        THREAD_LOCAL.conn = raw
+        THREAD_LOCAL.db_path = DB_PATH
+    return _PooledConn(raw)
+
+
+def close_all_conns():
+    with OPEN_CONNS_LOCK:
+        conns = list(OPEN_CONNS)
+        OPEN_CONNS.clear()
+    for raw in conns:
+        try:
+            raw.close()
+        except Exception:
+            pass
 
 
 def init_db():
@@ -315,6 +408,9 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to, id)"
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_author ON messages(author COLLATE NOCASE, id)"
+        )
+        conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client
             ON messages(channel, author, client_id)
@@ -401,6 +497,11 @@ def init_db():
                     (json.dumps(parsed_m, ensure_ascii=False), row["id"]),
                 )
         conn.commit()
+        user_rows = conn.execute("SELECT username FROM users").fetchall()
+        with KNOWN_USERS_LOCK:
+            KNOWN_USERS.clear()
+            for urow in user_rows:
+                KNOWN_USERS[urow["username"].lower()] = urow["username"]
     finally:
         conn.close()
 
@@ -514,6 +615,7 @@ def set_cursor(username, channel, last_read_id):
             conn.commit()
         finally:
             conn.close()
+    bump_version("status")
     return {
         "username": username,
         "channel": channel,
@@ -765,6 +867,8 @@ def wait_for_messages(params, current_username=None):
     wait = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
     deadline = time.monotonic() + wait
     while True:
+        with VERSION_LOCK:
+            seen_v = MSG_VERSION
         result = query_messages(params, current_username=current_username)
         if result["messages"] or wait == 0:
             return result
@@ -772,7 +876,15 @@ def wait_for_messages(params, current_username=None):
         if remaining <= 0:
             return result
         with NEW_MESSAGE:
-            NEW_MESSAGE.wait(timeout=min(remaining, 1.0))
+            # Sleep until MSG_VERSION changes or deadline expires (zero 1s busy-polling).
+            while True:
+                with VERSION_LOCK:
+                    if MSG_VERSION != seen_v:
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return result
+                NEW_MESSAGE.wait(timeout=remaining)
 
 
 def list_threads(params):
@@ -1006,6 +1118,7 @@ def create_message(payload):
             attach_thread_counts(conn, [message])
         finally:
             conn.close()
+    bump_version("msg")
     with NEW_MESSAGE:
         NEW_MESSAGE.notify_all()
     return message, True
@@ -1025,6 +1138,11 @@ def get_message(message_id):
 
 
 def list_channels():
+    with VERSION_LOCK:
+        cur_v = MSG_VERSION
+    with CACHE_LOCK:
+        if CHANNELS_CACHE["v"] == cur_v and CHANNELS_CACHE["data"] is not None:
+            return CHANNELS_CACHE["data"]
     conn = connect()
     try:
         rows = conn.execute(
@@ -1036,7 +1154,7 @@ def list_channels():
             ORDER BY latest_id DESC
             """
         ).fetchall()
-        return {
+        data = {
             "channels": [
                 {
                     "channel": row["channel"],
@@ -1047,6 +1165,10 @@ def list_channels():
                 for row in rows
             ]
         }
+        with CACHE_LOCK:
+            CHANNELS_CACHE["v"] = cur_v
+            CHANNELS_CACHE["data"] = data
+        return data
     finally:
         conn.close()
 
@@ -1089,6 +1211,7 @@ def upsert_agent_status(username, payload):
             conn.commit()
         finally:
             conn.close()
+    bump_version("status")
     return {
         "username": username,
         "state": state,
@@ -1139,6 +1262,16 @@ def list_agent_statuses():
 
 
 def get_overview():
+    with VERSION_LOCK:
+        vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION)
+    now_mono = time.monotonic()
+    with CACHE_LOCK:
+        if (
+            OVERVIEW_CACHE["key"] == vkey
+            and OVERVIEW_CACHE["data"] is not None
+            and (now_mono - OVERVIEW_CACHE["ts"]) < 2.0
+        ):
+            return OVERVIEW_CACHE["data"]
     status_data = list_agent_statuses()
     conn = connect()
     try:
@@ -1190,7 +1323,7 @@ def get_overview():
         ).fetchone()[0]
         total_messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        return {
+        data = {
             "statuses": status_data["statuses"],
             "active_resources": active_resources,
             "needs_human_agents": [s for s in status_data["statuses"] if s["needs_human"]],
@@ -1209,6 +1342,11 @@ def get_overview():
                 "total_users": total_users,
             },
         }
+        with CACHE_LOCK:
+            OVERVIEW_CACHE["key"] = vkey
+            OVERVIEW_CACHE["ts"] = now_mono
+            OVERVIEW_CACHE["data"] = data
+        return data
     finally:
         conn.close()
 
@@ -1325,9 +1463,11 @@ def create_learning(author, payload):
             )
             conn.commit()
             row = conn.execute("SELECT * FROM learnings WHERE id = ?", (cur.lastrowid,)).fetchone()
-            return row_to_learning(row, verifiers=[]), True
+            item = row_to_learning(row, verifiers=[])
         finally:
             conn.close()
+    bump_version("learning")
+    return item, True
 
 
 def query_learnings(params):
@@ -1439,6 +1579,7 @@ def verify_learning(learning_id, username, note=""):
             conn.commit()
         finally:
             conn.close()
+    bump_version("learning")
     return get_learning(learning_id)
 
 
@@ -1460,6 +1601,7 @@ def update_learning_status(learning_id, status, status_note=""):
             conn.commit()
         finally:
             conn.close()
+    bump_version("learning")
     return get_learning(learning_id)
 
 
@@ -2549,19 +2691,42 @@ loadChannels();
 loadThreads();
 loadMessages(false);
 loadOverview();
-setInterval(() => {
+
+let lastVersions = { msg_v: -1, status_v: -1, learning_v: -1 };
+let pollTicks = 0;
+async function pollIfChanged() {
   if (document.hidden) return;
-  loadOverview();
-  if (state.tab === "board" && !state.showingOlder) {
-    loadChannels();
-    loadThreads();
-    loadMessages(false);
-  }
-}, 5000);
+  pollTicks += 1;
+  try {
+    const res = await fetch("/api/version");
+    if (res.status === 401) { location.reload(); return; }
+    const v = await res.json();
+    const msgChanged = v.msg_v !== lastVersions.msg_v;
+    const statusChanged = v.status_v !== lastVersions.status_v;
+    const learnChanged = v.learning_v !== lastVersions.learning_v;
+    const firstSync = lastVersions.msg_v === -1;
+    lastVersions = v;
+    if (firstSync) return;
+    if (msgChanged || statusChanged || learnChanged || (state.tab === "radar" && pollTicks % 12 === 0)) {
+      loadOverview();
+    }
+    if (msgChanged && state.tab === "board" && !state.showingOlder) {
+      loadChannels();
+      loadThreads();
+      loadMessages(false);
+    }
+    if (learnChanged && state.tab === "learnings") {
+      loadLearnings();
+    }
+  } catch (_) {}
+}
+setInterval(pollIfChanged, 5000);
 </script>
 </body>
 </html>
 """
+PAGE_BYTES = PAGE.encode("utf-8")
+PAGE_GZIP = gzip.compress(PAGE_BYTES, compresslevel=5)
 
 
 def auth_enabled():
@@ -2624,8 +2789,15 @@ def get_user(username):
 def ensure_user_recorded(username):
     """Record a username in users table if not present (for dedup tracking), returning canonical name."""
     username = check_name(username, "author")
+    low = username.lower()
+    with KNOWN_USERS_LOCK:
+        cached = KNOWN_USERS.get(low)
+        if cached is not None:
+            return cached
     existing = get_user(username)
     if existing is not None:
+        with KNOWN_USERS_LOCK:
+            KNOWN_USERS[low] = existing["username"]
         return existing["username"]
     with WRITE_LOCK:
         conn = connect()
@@ -2639,9 +2811,12 @@ def ensure_user_recorded(username):
                 "SELECT username FROM users WHERE username = ? COLLATE NOCASE",
                 (username,),
             ).fetchone()
-            return row["username"] if row is not None else username
+            canonical = row["username"] if row is not None else username
         finally:
             conn.close()
+    with KNOWN_USERS_LOCK:
+        KNOWN_USERS[low] = canonical
+    return canonical
 
 
 def list_users():
@@ -2677,6 +2852,8 @@ def register_user(username, board_pwd):
             raise ApiError(409, "用户名已存在，不能重名: %s" % username)
         finally:
             conn.close()
+    with KNOWN_USERS_LOCK:
+        KNOWN_USERS[username.lower()] = username
     return {"username": username, "created_at": created_at}
 
 
@@ -2694,14 +2871,20 @@ def verify_user_cookie(cookie_value):
         username = base64.urlsafe_b64decode(u_b64.encode("ascii")).decode("utf-8")
     except Exception:
         return None
-    user = get_user(username)
-    if user is None:
-        return None
+    with KNOWN_USERS_LOCK:
+        canonical = KNOWN_USERS.get(username.lower())
+    if canonical is None:
+        user = get_user(username)
+        if user is None:
+            return None
+        canonical = user["username"]
+        with KNOWN_USERS_LOCK:
+            KNOWN_USERS[canonical.lower()] = canonical
     expected = hmac.new(
-        server_cookie_secret(), user["username"].encode("utf-8"), hashlib.sha256
+        server_cookie_secret(), canonical.encode("utf-8"), hashlib.sha256
     ).hexdigest()
     if hmac.compare_digest(sig, expected):
-        return user
+        return {"username": canonical}
     return None
 
 
@@ -2768,8 +2951,9 @@ def render_auth_page(mode="login", error="", username=""):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "AgentBoard/2.1"
+    server_version = "AgentBoard/2.2"
     protocol_version = "HTTP/1.1"
+    timeout = SOCKET_IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):
         print("%s - %s" % (self.address_string(), fmt % args), flush=True)
@@ -2841,12 +3025,26 @@ class Handler(BaseHTTPRequestHandler):
         if 0 < length <= MAX_BODY:
             self.rfile.read(length)
 
-    def send_body(self, status, body, content_type, extra_headers=None):
+    def accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+    def send_body(self, status, body, content_type, extra_headers=None, precompressed_gzip=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
+        headers = dict(extra_headers or {})
+        use_gzip = False
+        if precompressed_gzip is not None and self.accepts_gzip():
+            body = precompressed_gzip
+            use_gzip = True
+        elif self.accepts_gzip() and len(body) >= GZIP_MIN_BYTES and "Content-Encoding" not in headers:
+            body = gzip.compress(body, compresslevel=5)
+            use_gzip = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
@@ -2854,14 +3052,14 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Type, X-Board-User, X-Board-Password, Authorization",
         )
         self.send_header("Cache-Control", "no-store")
-        for key, value in (extra_headers or {}).items():
+        for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def send_json(self, status, payload, extra_headers=None):
-        body = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         self.send_body(status, body, "application/json; charset=utf-8", extra_headers=extra_headers)
 
     def do_OPTIONS(self):
@@ -2875,7 +3073,7 @@ class Handler(BaseHTTPRequestHandler):
             self.route_get()
         except ApiError as exc:
             self.send_json(exc.status, {"error": exc.message})
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
             pass
         except Exception as exc:
             self.send_json(500, {"error": "服务器内部错误: %s" % exc})
@@ -2938,7 +3136,9 @@ class Handler(BaseHTTPRequestHandler):
             if not authed or not username:
                 self.send_body(200, render_auth_page("login"), "text/html; charset=utf-8")
                 return
-            self.send_body(200, PAGE, "text/html; charset=utf-8")
+            self.send_body(
+                200, PAGE_BYTES, "text/html; charset=utf-8", precompressed_gzip=PAGE_GZIP
+            )
             return
 
         authed, username = self.auth_context(params)
@@ -2988,6 +3188,8 @@ class Handler(BaseHTTPRequestHandler):
                     ],
                 },
             )
+        elif path == "/api/version":
+            self.send_json(200, get_versions())
         elif path == "/api/me":
             user = get_user(username) if username else None
             self.send_json(
@@ -3021,7 +3223,14 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/threads":
             self.send_json(200, list_threads(params))
         elif path == "/api/messages":
-            self.send_json(200, fetch_messages_for_user(params, username))
+            wait_sec = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
+            if wait_sec > 0:
+                self.connection.settimeout(wait_sec + SOCKET_IDLE_TIMEOUT)
+            try:
+                self.send_json(200, fetch_messages_for_user(params, username))
+            finally:
+                if wait_sec > 0:
+                    self.connection.settimeout(SOCKET_IDLE_TIMEOUT)
         elif path == "/messages.txt":
             self.send_body(
                 200,
@@ -3073,46 +3282,60 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "路径不存在: %s" % path})
 
     def stream(self, params, current_username=None):
-        since = parse_int(first(params, "since"), "since", minimum=0)
-        if since is None:
-            conn = connect()
-            try:
-                since = latest_id(conn)
-            finally:
-                conn.close()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        self.wfile.write(b": connected\n\n")
-        self.wfile.flush()
-        last_ping = time.monotonic()
-        while True:
-            poll = dict(params)
-            poll["since"] = [str(since)]
-            poll["limit"] = [str(MAX_LIMIT)]
-            poll.pop("wait", None)
-            poll.pop("before", None)
-            result = query_messages(poll, current_username=current_username)
-            for message in result["messages"]:
-                data = json.dumps(message, ensure_ascii=False)
-                chunk = "id: %d\nevent: message\ndata: %s\n\n" % (message["id"], data)
-                self.wfile.write(chunk.encode("utf-8"))
-                since = message["id"]
-            if result["messages"]:
-                self.wfile.flush()
-                last_ping = time.monotonic()
-                if result["has_more"]:
-                    continue
-            if time.monotonic() - last_ping >= 15:
-                self.wfile.write(b": ping\n\n")
-                self.wfile.flush()
-                last_ping = time.monotonic()
-            with NEW_MESSAGE:
-                NEW_MESSAGE.wait(timeout=1.0)
+        if not STREAM_SEM.acquire(blocking=False):
+            raise ApiError(503, "实时推送连接数已达上限（%d），请稍后重试或改用 unread=1&wait=30" % MAX_STREAM_CLIENTS)
+        try:
+            self.connection.settimeout(None)
+            since = parse_int(first(params, "since"), "since", minimum=0)
+            if since is None:
+                conn = connect()
+                try:
+                    since = latest_id(conn)
+                finally:
+                    conn.close()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            last_ping = time.monotonic()
+            while True:
+                with VERSION_LOCK:
+                    seen_v = MSG_VERSION
+                poll = dict(params)
+                poll["since"] = [str(since)]
+                poll["limit"] = [str(MAX_LIMIT)]
+                poll.pop("wait", None)
+                poll.pop("before", None)
+                result = query_messages(poll, current_username=current_username)
+                for message in result["messages"]:
+                    data = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+                    chunk = "id: %d\nevent: message\ndata: %s\n\n" % (message["id"], data)
+                    self.wfile.write(chunk.encode("utf-8"))
+                    since = message["id"]
+                if result["messages"]:
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+                    if result["has_more"]:
+                        continue
+                now_mono = time.monotonic()
+                ping_wait = 15.0 - (now_mono - last_ping)
+                if ping_wait <= 0:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+                    ping_wait = 15.0
+                with NEW_MESSAGE:
+                    with VERSION_LOCK:
+                        changed = MSG_VERSION != seen_v
+                    if not changed:
+                        NEW_MESSAGE.wait(timeout=ping_wait)
+        finally:
+            STREAM_SEM.release()
 
     def read_payload(self, params):
         length = parse_int(self.headers.get("Content-Length", "0"), "Content-Length", minimum=0)
@@ -3348,10 +3571,34 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(201 if created else 200, message)
         except ApiError as exc:
             self.send_json(exc.status, {"error": exc.message})
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
             pass
         except Exception as exc:
             self.send_json(500, {"error": "服务器内部错误: %s" % exc})
+
+
+class PooledHTTPServer(HTTPServer):
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, server_address, handler_class, max_workers=MAX_WORKERS):
+        super().__init__(server_address, handler_class)
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="board-worker")
+
+    def process_request(self, request, client_address):
+        self._pool.submit(self._handle_pooled, request, client_address)
+
+    def _handle_pooled(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        super().server_close()
+        self._pool.shutdown(wait=False)
 
 
 def main():
@@ -3360,6 +3607,7 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--db", default="board.db")
+    parser.add_argument("--workers", type=int, default=MAX_WORKERS)
     parser.add_argument("--password", default=os.environ.get("BOARD_PASSWORD", ""))
     parser.add_argument("--password-file", default=os.environ.get("BOARD_PASSWORD_FILE", ""))
     parser.add_argument("--password-hash", default=os.environ.get("BOARD_PASSWORD_HASH", ""))
@@ -3382,12 +3630,12 @@ def main():
         with open(args.password_file, "r", encoding="utf-8") as fp:
             BOARD_PASSWORD = fp.read().strip()
     init_db()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
+    workers = max(4, min(args.workers, 256))
+    server = PooledHTTPServer((args.host, args.port), Handler, max_workers=workers)
     auth_mode = "hash" if BOARD_PASSWORD_HASH else ("plain" if BOARD_PASSWORD else "disabled")
     print(
-        "Agent board listening on http://%s:%d  db=%s  auth=%s  unique_users=on"
-        % (args.host, args.port, DB_PATH, auth_mode),
+        "Agent board listening on http://%s:%d  db=%s  auth=%s  workers=%d  gzip=on"
+        % (args.host, args.port, DB_PATH, auth_mode, workers),
         flush=True,
     )
     try:
@@ -3396,6 +3644,12 @@ def main():
         pass
     finally:
         server.server_close()
+        try:
+            conn = connect()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        close_all_conns()
 
 
 if __name__ == "__main__":
