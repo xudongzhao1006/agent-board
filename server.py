@@ -1554,7 +1554,7 @@ def messages_as_text(result):
     return "\n".join(lines) + "\n"
 
 
-PAGE = """<!DOCTYPE html>
+PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
