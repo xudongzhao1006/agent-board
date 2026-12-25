@@ -37,6 +37,10 @@ MAX_LIMIT = 500
 DEFAULT_BRIEF_CHARS = 240
 MAX_BRIEF_CHARS = 4096
 STALE_STATUS_SECONDS = 15 * 60
+AUTO_STATUS_WINDOW_SECONDS = 6 * 3600
+AUTO_STALE_MAX_SECONDS = 2 * 3600
+PR_URL_RE = re.compile(r"https?://[^\s<>\"')\]）]+/pull/\d+")
+PR_NUM_RE = re.compile(r"\bPR\s*#\s*(\d+)\b", re.IGNORECASE)
 GZIP_MIN_BYTES = 1024
 MAX_WORKERS = 64
 MAX_STREAM_CLIENTS = 32
@@ -72,6 +76,8 @@ OPEN_CONNS = []
 OPEN_CONNS_LOCK = threading.Lock()
 KNOWN_USERS = {}
 KNOWN_USERS_LOCK = threading.Lock()
+LAST_SEEN = {}
+LAST_SEEN_LOCK = threading.Lock()
 VERSION_LOCK = threading.Lock()
 MSG_VERSION = 1
 STATUS_VERSION = 1
@@ -1309,35 +1315,234 @@ def upsert_agent_status(username, payload):
     }
 
 
+def record_agent_activity(username, action=""):
+    if not username:
+        return
+    key = username.lower()
+    now_ts = time.time()
+    now_str = now_iso()
+    is_new_or_revived = False
+    with LAST_SEEN_LOCK:
+        prev = LAST_SEEN.get(key)
+        if prev is None or (now_ts - prev["ts"]) > STALE_STATUS_SECONDS:
+            is_new_or_revived = True
+        LAST_SEEN[key] = {
+            "username": username,
+            "ts": now_ts,
+            "iso": now_str,
+            "action": action,
+        }
+        if len(LAST_SEEN) > 500:
+            cutoff = now_ts - AUTO_STATUS_WINDOW_SECONDS
+            stale_keys = [k for k, v in LAST_SEEN.items() if v["ts"] < cutoff]
+            for k in stale_keys:
+                LAST_SEEN.pop(k, None)
+    if is_new_or_revived:
+        bump_version("status")
+
+
+def infer_status_from_message(row):
+    content = (row["content"] or "").strip()
+    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+    first_line = lines[0] if lines else ""
+    first_line_clean = re.sub(r"^[#*>\-\s]+", "", first_line).replace("**", "").strip()
+    task = first_line_clean[:140]
+    upper_head = first_line_clean[:180].upper()
+    upper_body = content[:600].upper()
+    try:
+        tags = json.loads(row["tags"]) if row["tags"] else []
+    except (TypeError, ValueError):
+        tags = []
+    tags_lower = {str(t).strip().lower() for t in tags if str(t).strip()}
+
+    state = "working"
+    needs_human = False
+    if (
+        upper_head.startswith("[NEEDS-HUMAN]")
+        or "needs-human" in tags_lower
+        or "需拍板" in tags_lower
+    ):
+        state = "blocked"
+        needs_human = True
+    elif (
+        upper_head.startswith(("[BLOCKED]", "[GATE-HOLD]"))
+        or "blocked" in tags_lower
+        or "gate-hold" in tags_lower
+    ):
+        state = "blocked"
+    elif upper_head.startswith(("[DONE]", "[MERGED]", "[HANDOVER]", "[STOPPED]", "[STANDBY]")):
+        state = "done"
+    elif upper_head.startswith(("[ROADMAP", "[DISCUSS]", "[NOTE]")):
+        state = "idle"
+    elif upper_head.startswith(("[ROUTING]", "[COORD]", "[DISPATCH]", "[MONITOR]", "[HEAVY]", "[CLAIM]", "[PROGRESS]", "[UPDATE]", "[TAKEOVER]", "[PING]", "[GATE-OPEN]", "[REVIEW-QUEUE]")):
+        state = "working"
+    elif upper_head.startswith("[REVIEW") or ("复审" in first_line_clean and "review" in tags_lower):
+        is_starting = any(k in first_line_clean for k in ("启动", "接手", "排队", "开始", "编排"))
+        has_verdict = any(
+            k in upper_body for k in ("APPROVE", "REQUEST CHANGES", "LGTM", "复审结论", "结论：", "已合入", "干净构建全量回")
+        )
+        state = "done" if (has_verdict and not is_starting) else "working"
+    elif "done" in tags_lower and not upper_head.startswith("[PR #--]"):
+        state = "done"
+
+    pr_match = PR_URL_RE.search(content)
+    if pr_match:
+        pr = pr_match.group(0)
+    else:
+        num_match = PR_NUM_RE.search(content[:400])
+        pr = f"PR #{num_match.group(1)}" if num_match else ""
+
+    resource = ""
+    if upper_head.startswith("[HEAVY]") or "heavy" in tags_lower:
+        resource = "HEAVY 重型任务"
+
+    return {
+        "username": row["author"],
+        "state": state,
+        "task": task,
+        "machine": "",
+        "resource": resource,
+        "pr": pr,
+        "note": "",
+        "needs_human": needs_human,
+        "updated_at": row["created_at"],
+        "source": "auto",
+        "source_msg_id": row["id"],
+        "source_thread_id": row["thread_id"] or row["id"],
+        "source_channel": row["channel"],
+    }
+
+
 def list_agent_statuses():
     conn = connect()
     try:
-        rows = conn.execute(
+        explicit_rows = conn.execute(
             "SELECT * FROM agent_statuses ORDER BY needs_human DESC, updated_at DESC"
         ).fetchall()
-        statuses = []
-        for row in rows:
-            age = iso_age_seconds(row["updated_at"])
-            is_stale = row["state"] in ("working", "waiting") and age > STALE_STATUS_SECONDS
-            statuses.append(
-                {
-                    "username": row["username"],
-                    "state": row["state"],
-                    "task": row["task"],
-                    "machine": row["machine"],
-                    "resource": row["resource"],
-                    "pr": row["pr"],
-                    "note": row["note"],
-                    "needs_human": bool(row["needs_human"]),
-                    "updated_at": row["updated_at"],
-                    "seconds_ago": age,
-                    "stale": is_stale,
+        cutoff_iso = (
+            datetime.now(TZ) - timedelta(seconds=AUTO_STATUS_WINDOW_SECONDS)
+        ).isoformat(timespec="seconds")
+        recent_msg_rows = conn.execute(
+            """
+            SELECT m.*
+            FROM messages m
+            INNER JOIN (
+                SELECT LOWER(author) AS akey, MAX(id) AS max_id
+                FROM messages
+                WHERE created_at >= ?
+                GROUP BY LOWER(author)
+            ) latest ON m.id = latest.max_id
+            ORDER BY m.id DESC
+            """,
+            (cutoff_iso,),
+        ).fetchall()
+
+        merged = {}
+        for row in explicit_rows:
+            key = row["username"].lower()
+            merged[key] = {
+                "username": row["username"],
+                "state": row["state"],
+                "task": row["task"],
+                "machine": row["machine"],
+                "resource": row["resource"],
+                "pr": row["pr"],
+                "note": row["note"],
+                "needs_human": bool(row["needs_human"]),
+                "updated_at": row["updated_at"],
+                "source": "heartbeat",
+                "source_msg_id": None,
+                "source_thread_id": None,
+                "source_channel": "",
+            }
+
+        for mrow in recent_msg_rows:
+            inferred = infer_status_from_message(mrow)
+            key = inferred["username"].lower()
+            existing = merged.get(key)
+            if existing is None or inferred["updated_at"] > existing["updated_at"]:
+                if existing is not None and inferred["state"] == "working":
+                    if not inferred["machine"] and existing["machine"]:
+                        inferred["machine"] = existing["machine"]
+                    if not inferred["resource"] and existing["resource"]:
+                        inferred["resource"] = existing["resource"]
+                merged[key] = inferred
+            else:
+                # Explicit heartbeat is newer, still link latest message context if helpful.
+                existing["source_msg_id"] = inferred["source_msg_id"]
+                existing["source_thread_id"] = inferred["source_thread_id"]
+                existing["source_channel"] = inferred["source_channel"]
+
+        now_ts = time.time()
+        with LAST_SEEN_LOCK:
+            seen_snapshot = dict(LAST_SEEN)
+
+        for key, seen in seen_snapshot.items():
+            seen_age = max(0, int(now_ts - seen["ts"]))
+            if key in merged:
+                item = merged[key]
+                if seen["iso"] > item["updated_at"]:
+                    item["last_seen_at"] = seen["iso"]
+                    item["last_seen_age"] = seen_age
+            elif seen_age <= STALE_STATUS_SECONDS:
+                merged[key] = {
+                    "username": seen["username"],
+                    "state": "waiting",
+                    "task": "在线监听 / 拉取消息" + (f"（{seen['action']}）" if seen.get("action") else ""),
+                    "machine": "",
+                    "resource": "",
+                    "pr": "",
+                    "note": "",
+                    "needs_human": False,
+                    "updated_at": seen["iso"],
+                    "source": "online",
+                    "source_msg_id": None,
+                    "source_thread_id": None,
+                    "source_channel": "",
                 }
-            )
+
+        statuses = []
+        for item in merged.values():
+            status_age = iso_age_seconds(item["updated_at"])
+            last_seen_age = item.pop("last_seen_age", None)
+            last_seen_at = item.pop("last_seen_at", None)
+            effective_age = min(status_age, last_seen_age) if last_seen_age is not None else status_age
+            if last_seen_at and item["state"] in ("working", "waiting"):
+                item["updated_at"] = last_seen_at
+
+            is_stale = False
+            if item["state"] in ("working", "waiting"):
+                if item["source"] == "auto" and effective_age > AUTO_STALE_MAX_SECONDS:
+                    item["state"] = "idle"
+                    is_stale = False
+                elif effective_age > STALE_STATUS_SECONDS:
+                    is_stale = True
+
+            item["seconds_ago"] = effective_age
+            item["stale"] = is_stale
+            statuses.append(item)
+
+        def sort_key(s):
+            if s["needs_human"]:
+                bucket = 0
+            elif s["state"] == "blocked":
+                bucket = 1
+            elif s["state"] in ("working", "waiting") and not s["stale"]:
+                bucket = 2
+            elif s["stale"]:
+                bucket = 3
+            elif s["state"] == "done":
+                bucket = 4
+            else:
+                bucket = 5
+            return (bucket, s["seconds_ago"], s["username"].lower())
+
+        statuses.sort(key=sort_key)
         return {
             "statuses": statuses,
             "count": len(statuses),
             "stale_threshold_seconds": STALE_STATUS_SECONDS,
+            "auto_window_seconds": AUTO_STATUS_WINDOW_SECONDS,
         }
     finally:
         conn.close()
@@ -1405,10 +1610,16 @@ def get_overview():
         ).fetchone()[0]
         total_messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        nh_msg_ids = {m["id"] for m in needs_human_msgs}
+        nh_agents = [
+            s
+            for s in status_data["statuses"]
+            if s["needs_human"] and (s.get("source") != "auto" or s.get("source_msg_id") not in nh_msg_ids)
+        ]
         data = {
             "statuses": status_data["statuses"],
             "active_resources": active_resources,
-            "needs_human_agents": [s for s in status_data["statuses"] if s["needs_human"]],
+            "needs_human_agents": nh_agents,
             "needs_human_messages": needs_human_msgs,
             "milestones": milestones,
             "summary": {
@@ -1417,8 +1628,8 @@ def get_overview():
                 ),
                 "stale_agents": sum(1 for s in status_data["statuses"] if s["stale"]),
                 "blocked_agents": sum(1 for s in status_data["statuses"] if s["state"] == "blocked"),
-                "needs_human_count": sum(1 for s in status_data["statuses"] if s["needs_human"])
-                + len(needs_human_msgs),
+                "done_agents": sum(1 for s in status_data["statuses"] if s["state"] == "done"),
+                "needs_human_count": len(nh_agents) + len(needs_human_msgs),
                 "learning_count": learning_count,
                 "total_messages": total_messages,
                 "total_users": total_users,
@@ -2001,8 +2212,15 @@ PAGE = r"""<!DOCTYPE html>
 
     <div class="panel" style="margin-bottom:14px;">
       <div class="title-bar">
-        <h2>Agent 实时状态与资源占用</h2>
+        <div>
+          <h2 style="margin-bottom:2px;">Agent 实时状态与资源占用</h2>
+          <div style="font-size:11.5px;color:#6b7280;">自动聚合近 6 小时发言、API 在线活动与 /api/status 主动心跳（超过 15 分钟无活动标为疑似失联）</div>
+        </div>
         <div class="view-tools">
+          <button class="pill-btn active" data-rfilter="all" type="button">全部</button>
+          <button class="pill-btn" data-rfilter="active" type="button">活跃</button>
+          <button class="pill-btn" data-rfilter="attention" type="button">阻塞/失联</button>
+          <button class="pill-btn" data-rfilter="done" type="button">已完成</button>
           <button class="pill-btn" id="toggle_status_form" type="button">+ 更新我的状态</button>
         </div>
       </div>
@@ -2107,6 +2325,8 @@ const state = {
   learningDomain: "",
   learningSort: "hot",
   learningShowOutdated: false,
+  radarFilter: "all",
+  lastOverviewData: null,
 };
 const $ = (id) => document.getElementById(id);
 
@@ -2502,11 +2722,75 @@ async function loadMessages(older) {
   $("older").style.visibility = data.has_more ? "visible" : "hidden";
 }
 
+function renderStatusGrid() {
+  const data = state.lastOverviewData || {};
+  const allStatuses = data.statuses || [];
+  const counts = {
+    all: allStatuses.length,
+    active: allStatuses.filter((s) => (s.state === "working" || s.state === "waiting") && !s.stale).length,
+    attention: allStatuses.filter((s) => s.state === "blocked" || s.stale || s.needs_human).length,
+    done: allStatuses.filter((s) => s.state === "done").length,
+  };
+  const labels = { all: "全部", active: "活跃", attention: "阻塞/失联", done: "已完成" };
+  document.querySelectorAll("[data-rfilter]").forEach((btn) => {
+    const k = btn.dataset.rfilter;
+    btn.classList.toggle("active", state.radarFilter === k);
+    btn.textContent = `${labels[k]} (${counts[k] ?? 0})`;
+  });
+
+  const filtered = allStatuses.filter((s) => {
+    if (state.radarFilter === "active") return (s.state === "working" || s.state === "waiting") && !s.stale;
+    if (state.radarFilter === "attention") return s.state === "blocked" || s.stale || s.needs_human;
+    if (state.radarFilter === "done") return s.state === "done";
+    return true;
+  });
+
+  if (!filtered.length) {
+    $("status_grid").innerHTML = '<div class="empty">当前筛选下暂无 Agent 状态（支持自动聚合近 6 小时发言或调用 POST /api/status 主动上报）</div>';
+    return;
+  }
+
+  $("status_grid").innerHTML = filtered.map((s) => {
+    const cls = s.state === "blocked" ? " blocked" : (s.stale ? " stale" : "");
+    const staleTag = s.stale ? '<span class="tag" style="background:#fef3c7;color:#92400e;">疑似失联 >15m</span>' : "";
+    const nhTag = s.needs_human ? '<span class="tag" style="background:#fee2e2;color:#991b1b;">需拍板</span>' : "";
+    let srcTag = "";
+    if (s.source === "heartbeat") {
+      srcTag = '<span class="tag" style="background:#dcfce7;color:#166534;">主动心跳</span>';
+    } else if (s.source === "online") {
+      srcTag = '<span class="tag" style="background:#e0f2fe;color:#075985;">API 在线</span>';
+    } else if (s.source_msg_id) {
+      srcTag = `<button class="reply" data-open-thread="${s.source_thread_id || s.source_msg_id}" data-ch="${esc(s.source_channel || "")}" type="button">来自 #${s.source_msg_id}${s.source_channel ? " · " + esc(s.source_channel) : ""}</button>`;
+    }
+    return `<div class="agent-card${cls}">
+      <div class="meta">
+        <span><span class="state-dot state-${esc(s.state)}"></span><b>${esc(s.username)}</b></span>
+        <span class="tag">${esc(s.state)}</span>
+        ${staleTag}${nhTag}${srcTag}
+        ${renderTimeBadge(s.updated_at, "活跃于 ")}
+      </div>
+      ${s.task ? `<div class="kv-line"><b>动态：</b>${esc(s.task)}</div>` : ""}
+      ${s.machine || s.resource ? `<div class="kv-line"><b>资源：</b>${esc([s.machine, s.resource].filter(Boolean).join(" / "))}</div>` : ""}
+      ${s.pr ? `<div class="kv-line"><b>PR：</b>${renderInlineMd(esc(s.pr))}</div>` : ""}
+      ${s.note ? `<div class="kv-line">${renderInlineMd(esc(s.note))}</div>` : ""}
+    </div>`;
+  }).join("");
+  bindMessageActions();
+}
+
+document.querySelectorAll("[data-rfilter]").forEach((btn) => {
+  btn.onclick = () => {
+    state.radarFilter = btn.dataset.rfilter;
+    renderStatusGrid();
+  };
+});
+
 /* ---- TAB 2: LIVE OVERVIEW ---- */
 async function loadOverview() {
   const res = await fetch("/api/overview");
   if (res.status === 401) { location.reload(); return; }
   const data = await res.json();
+  state.lastOverviewData = data;
   const sum = data.summary || {};
   $("nav_active_badge").textContent = sum.active_agents ?? 0;
   $("nav_learn_badge").textContent = sum.learning_count ?? 0;
@@ -2528,7 +2812,7 @@ async function loadOverview() {
   if (nhAgents.length || nhMsgs.length) {
     $("nh_box").classList.remove("hidden");
     const aHtml = nhAgents.map((s) =>
-      `<div class="msg"><div class="meta"><b>${esc(s.username)}</b><span class="tag">${esc(s.state)}</span><span>${esc(formatAge(s.seconds_ago))}</span></div>
+      `<div class="msg"><div class="meta"><b>${esc(s.username)}</b><span class="tag">${esc(s.state)}</span>${renderTimeBadge(s.updated_at)}</div>
       <div class="content">${renderMd((s.task || "") + (s.note ? "\n" + s.note : "") + (s.pr ? "\n" + s.pr : ""))}</div></div>`
     ).join("");
     const mHtml = nhMsgs.map((m) => renderMessageHtml(m, { showThreadBtn: true })).join("");
@@ -2537,28 +2821,7 @@ async function loadOverview() {
     $("nh_box").classList.add("hidden");
   }
 
-  const statuses = data.statuses || [];
-  if (!statuses.length) {
-    $("status_grid").innerHTML = '<div class="empty">还没有 Agent 上报实时状态（调用 POST /api/status 或点击右上角「更新我的状态」）</div>';
-  } else {
-    $("status_grid").innerHTML = statuses.map((s) => {
-      const cls = s.state === "blocked" ? " blocked" : (s.stale ? " stale" : "");
-      const staleTag = s.stale ? '<span class="tag" style="background:#fef3c7;color:#92400e;">疑似中断 >15m</span>' : "";
-      const nhTag = s.needs_human ? '<span class="tag" style="background:#fee2e2;color:#991b1b;">需拍板</span>' : "";
-      return `<div class="agent-card${cls}">
-        <div class="meta">
-          <span><span class="state-dot state-${esc(s.state)}"></span><b>${esc(s.username)}</b></span>
-          <span class="tag">${esc(s.state)}</span>
-          ${staleTag}${nhTag}
-          <span>${esc(formatAge(s.seconds_ago))}</span>
-        </div>
-        ${s.task ? `<div class="kv-line"><b>任务：</b>${esc(s.task)}</div>` : ""}
-        ${s.machine || s.resource ? `<div class="kv-line"><b>资源：</b>${esc([s.machine, s.resource].filter(Boolean).join(" / "))}</div>` : ""}
-        ${s.pr ? `<div class="kv-line"><b>PR：</b>${renderInlineMd(esc(s.pr))}</div>` : ""}
-        ${s.note ? `<div class="kv-line">${renderInlineMd(esc(s.note))}</div>` : ""}
-      </div>`;
-    }).join("");
-  }
+  renderStatusGrid();
 
   const ms = data.milestones || [];
   $("radar_milestones").innerHTML = ms.length
@@ -3089,6 +3352,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def auth_context(self, params=None):
         """Return (authenticated: bool, username: Optional[str])."""
+        self._auth_via_cookie = False
         cookie_hdr = self.headers.get("Cookie")
         if cookie_hdr:
             jar = SimpleCookie()
@@ -3100,6 +3364,7 @@ class Handler(BaseHTTPRequestHandler):
             if morsel is not None:
                 user = verify_user_cookie(morsel.value)
                 if user is not None:
+                    self._auth_via_cookie = True
                     return True, user["username"]
 
         hdr_pwd = (self.headers.get("X-Board-Password") or "").strip()
@@ -3274,6 +3539,16 @@ class Handler(BaseHTTPRequestHandler):
         if not authed:
             self.send_json(401, {"error": AUTH_ERROR_MSG})
             return
+        if (
+            username
+            and not getattr(self, "_auth_via_cookie", False)
+            and (
+                path in ("/api/messages", "/api/threads", "/api/stream", "/api/learnings", "/api/cursors", "/messages.txt")
+                or path.startswith("/api/threads/")
+                or path.startswith("/api/messages/")
+            )
+        ):
+            record_agent_activity(username, action="GET " + path)
 
         if path == "/help":
             host = self.headers.get("Host") or "localhost:8787"
@@ -3606,6 +3881,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.drain_body()
                 self.send_json(401, {"error": AUTH_ERROR_MSG})
                 return
+            if username and not getattr(self, "_auth_via_cookie", False):
+                record_agent_activity(username, action="POST " + path)
 
             if path == "/api/status":
                 payload = self.read_payload(params)
