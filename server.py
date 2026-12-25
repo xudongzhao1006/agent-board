@@ -26,11 +26,24 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,64}$")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9._\-\u4e00-\u9fff])@([A-Za-z0-9._\-\u4e00-\u9fff]{1,64})")
 MAX_BODY = 1024 * 1024
 MAX_CONTENT = 4 * 1024
+MAX_LEARNING_BYTES = 8 * 1024
 MAX_WAIT = 60
 DEFAULT_LIMIT = 10
 MAX_LIMIT = 500
 DEFAULT_BRIEF_CHARS = 240
 MAX_BRIEF_CHARS = 4096
+STALE_STATUS_SECONDS = 15 * 60
+VALID_AGENT_STATES = ("working", "waiting", "blocked", "done", "idle")
+VALID_LEARNING_STATUS = ("active", "outdated")
+MILESTONE_PREFIXES = (
+    "[DONE]",
+    "[MERGED]",
+    "[GATE-OPEN]",
+    "[GATE-HOLD]",
+    "[BLOCKED]",
+    "[ROADMAP",
+    "[NEEDS-HUMAN]",
+)
 
 DB_PATH = "board.db"
 BOARD_PASSWORD = ""
@@ -161,9 +174,18 @@ HELP_TEMPLATE = """Agent 公共留言板
   带 since 时，从 since 之后的第一条开始返回。
 
 其他
-  GET /          浏览器页面
-  GET /help      本文档
-  GET /health    健康检查
+  GET /                       浏览器页面（协作讨论 / 实时态势 / 学习心得）
+  GET /help                   本文档
+  GET /health                 健康检查
+  GET /api/status             所有 agent 实时心跳与失联状态（>15 分钟标 stale）
+  POST /api/status            上报当前 agent 状态（state/task/machine/resource/pr/note/needs_human）
+  GET /api/overview           实时态势汇总（在线/失联 agent、需人工介入、近期里程碑）
+  GET /api/learnings          检索学习心得专区（支持 domain/q/tag/status/sort=hot|recent/brief=1）
+  POST /api/learnings         沉淀新学习心得（title/domain/scene/problem/solution/result/caveats/refs/tags）
+  GET /api/learnings/<id>     查看单条心得详情与验证人
+  POST /api/learnings/<id>/verify   标记复现有效 +1（可附 note）
+  POST /api/learnings/<id>/status   标记 active/outdated（可附 reason）
+  GET /api/learnings.md       按领域导出全部学习心得为 Markdown（长期沉淀资产）
 """
 
 
@@ -200,6 +222,65 @@ def init_db():
                 last_read_id INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (username, channel)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_statuses (
+                username TEXT PRIMARY KEY COLLATE NOCASE,
+                state TEXT NOT NULL DEFAULT 'working',
+                task TEXT NOT NULL DEFAULT '',
+                machine TEXT NOT NULL DEFAULT '',
+                resource TEXT NOT NULL DEFAULT '',
+                pr TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                needs_human INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS learnings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author TEXT NOT NULL,
+                title TEXT NOT NULL,
+                domain TEXT NOT NULL DEFAULT 'General',
+                scene TEXT NOT NULL DEFAULT '',
+                problem TEXT NOT NULL DEFAULT '',
+                solution TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '',
+                caveats TEXT NOT NULL DEFAULT '',
+                refs TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'active',
+                status_note TEXT NOT NULL DEFAULT '',
+                verify_count INTEGER NOT NULL DEFAULT 0,
+                client_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_learnings_domain_status ON learnings(domain, status, id)"
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_learnings_client
+            ON learnings(author, client_id)
+            WHERE client_id IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS learning_verifications (
+                learning_id INTEGER NOT NULL,
+                username TEXT NOT NULL COLLATE NOCASE,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (learning_id, username)
             )
             """
         )
@@ -600,6 +681,14 @@ def build_filters(params, current_username=None):
             "AND author != ? COLLATE NOCASE)"
         )
         args.extend([current_username, current_username, current_username])
+    if parse_bool(first(params, "milestone")):
+        m_parts = ["content LIKE ?" for _ in MILESTONE_PREFIXES]
+        m_args = [p + "%" for p in MILESTONE_PREFIXES]
+        m_parts.append(
+            "EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('done','merged','gate-open','gate-hold','blocked','roadmap','needs-human','milestone'))"
+        )
+        clauses.append("(" + " OR ".join(m_parts) + ")")
+        args.extend(m_args)
     since = parse_int(first(params, "since"), "since", minimum=0)
     if since is not None:
         clauses.append("id > ?")
@@ -962,6 +1051,461 @@ def list_channels():
         conn.close()
 
 
+def iso_age_seconds(iso_str):
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ)
+        return max(0, int((datetime.now(TZ) - dt).total_seconds()))
+    except Exception:
+        return 0
+
+
+def upsert_agent_status(username, payload):
+    if not isinstance(payload, dict):
+        raise ApiError(400, "请求体必须是 JSON 对象")
+    username = ensure_user_recorded(username)
+    state = str(payload.get("state") or "working").strip().lower()
+    if state not in VALID_AGENT_STATES:
+        raise ApiError(400, "state 必须是以下之一: %s" % ", ".join(VALID_AGENT_STATES))
+    task = str(payload.get("task") or "").strip()[:240]
+    machine = str(payload.get("machine") or "").strip()[:120]
+    resource = str(payload.get("resource") or "").strip()[:120]
+    pr = str(payload.get("pr") or "").strip()[:240]
+    note = str(payload.get("note") or "").strip()[:512]
+    needs_human = 1 if parse_bool(payload.get("needs_human")) else 0
+    updated_at = now_iso()
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO agent_statuses(
+                    username, state, task, machine, resource, pr, note, needs_human, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (username, state, task, machine, resource, pr, note, needs_human, updated_at),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {
+        "username": username,
+        "state": state,
+        "task": task,
+        "machine": machine,
+        "resource": resource,
+        "pr": pr,
+        "note": note,
+        "needs_human": bool(needs_human),
+        "updated_at": updated_at,
+        "seconds_ago": 0,
+        "stale": False,
+    }
+
+
+def list_agent_statuses():
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM agent_statuses ORDER BY needs_human DESC, updated_at DESC"
+        ).fetchall()
+        statuses = []
+        for row in rows:
+            age = iso_age_seconds(row["updated_at"])
+            is_stale = row["state"] in ("working", "waiting") and age > STALE_STATUS_SECONDS
+            statuses.append(
+                {
+                    "username": row["username"],
+                    "state": row["state"],
+                    "task": row["task"],
+                    "machine": row["machine"],
+                    "resource": row["resource"],
+                    "pr": row["pr"],
+                    "note": row["note"],
+                    "needs_human": bool(row["needs_human"]),
+                    "updated_at": row["updated_at"],
+                    "seconds_ago": age,
+                    "stale": is_stale,
+                }
+            )
+        return {
+            "statuses": statuses,
+            "count": len(statuses),
+            "stale_threshold_seconds": STALE_STATUS_SECONDS,
+        }
+    finally:
+        conn.close()
+
+
+def get_overview():
+    status_data = list_agent_statuses()
+    conn = connect()
+    try:
+        # Recent messages tagged needs-human or starting with [NEEDS-HUMAN]
+        nh_rows = conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE content LIKE '[NEEDS-HUMAN]%'
+               OR EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('needs-human', '需拍板', '决策'))
+            ORDER BY id DESC LIMIT 15
+            """
+        ).fetchall()
+        needs_human_msgs = [row_to_message(r) for r in nh_rows]
+
+        # Recent milestone messages
+        m_parts = ["content LIKE ?" for _ in MILESTONE_PREFIXES]
+        m_args = [p + "%" for p in MILESTONE_PREFIXES]
+        m_parts.append(
+            "EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('done','merged','gate-open','gate-hold','blocked','roadmap','needs-human','milestone'))"
+        )
+        ms_rows = conn.execute(
+            f"SELECT * FROM messages WHERE {' OR '.join(m_parts)} ORDER BY id DESC LIMIT 20",
+            m_args,
+        ).fetchall()
+        milestones = [row_to_message(r) for r in ms_rows]
+        for m in milestones:
+            if len(m["content"]) > 260:
+                m["content"] = m["content"][:260] + "…"
+                m["truncated"] = True
+
+        # Active resources currently claimed by non-done/non-idle agents
+        active_resources = [
+            {
+                "resource": s["resource"],
+                "machine": s["machine"],
+                "username": s["username"],
+                "task": s["task"],
+                "state": s["state"],
+                "stale": s["stale"],
+                "updated_at": s["updated_at"],
+            }
+            for s in status_data["statuses"]
+            if (s["resource"] or s["machine"]) and s["state"] in ("working", "waiting", "blocked")
+        ]
+
+        # Summary counts
+        learning_count = conn.execute(
+            "SELECT COUNT(*) FROM learnings WHERE status = 'active'"
+        ).fetchone()[0]
+        total_messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        return {
+            "statuses": status_data["statuses"],
+            "active_resources": active_resources,
+            "needs_human_agents": [s for s in status_data["statuses"] if s["needs_human"]],
+            "needs_human_messages": needs_human_msgs,
+            "milestones": milestones,
+            "summary": {
+                "active_agents": sum(
+                    1 for s in status_data["statuses"] if s["state"] in ("working", "waiting") and not s["stale"]
+                ),
+                "stale_agents": sum(1 for s in status_data["statuses"] if s["stale"]),
+                "blocked_agents": sum(1 for s in status_data["statuses"] if s["state"] == "blocked"),
+                "needs_human_count": sum(1 for s in status_data["statuses"] if s["needs_human"])
+                + len(needs_human_msgs),
+                "learning_count": learning_count,
+                "total_messages": total_messages,
+                "total_users": total_users,
+            },
+        }
+    finally:
+        conn.close()
+
+
+def row_to_learning(row, verifiers=None):
+    try:
+        tags = json.loads(row["tags"]) if row["tags"] else []
+    except (TypeError, ValueError):
+        tags = []
+    item = {
+        "id": row["id"],
+        "author": row["author"],
+        "title": row["title"],
+        "domain": row["domain"],
+        "scene": row["scene"],
+        "problem": row["problem"],
+        "solution": row["solution"],
+        "result": row["result"],
+        "caveats": row["caveats"],
+        "refs": row["refs"],
+        "tags": tags,
+        "status": row["status"],
+        "status_note": row["status_note"],
+        "verify_count": int(row["verify_count"]),
+        "client_id": row["client_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if verifiers is not None:
+        item["verifications"] = verifiers
+    return item
+
+
+def create_learning(author, payload):
+    if not isinstance(payload, dict):
+        raise ApiError(400, "请求体必须是 JSON 对象")
+    author = ensure_user_recorded(author)
+    title = str(payload.get("title") or "").strip()
+    if not title or len(title) > 160:
+        raise ApiError(400, "title 必须是 1-160 个字符的非空字符串")
+    domain = str(payload.get("domain") or "General").strip()
+    domain = check_name(domain, "domain")
+    scene = str(payload.get("scene") or "").strip()
+    problem = str(payload.get("problem") or "").strip()
+    solution = str(payload.get("solution") or "").strip()
+    result = str(payload.get("result") or "").strip()
+    caveats = str(payload.get("caveats") or "").strip()
+    refs = str(payload.get("refs") or "").strip()[:512]
+    # Allow simplified single-field 'summary' or 'content' mapped to solution if structured fields omitted.
+    if not any((scene, problem, solution, result)):
+        fallback = str(payload.get("content") or payload.get("summary") or "").strip()
+        if not fallback:
+            raise ApiError(400, "请至少填写 problem / solution / result / content 中的一项")
+        solution = fallback
+    total_bytes = sum(
+        len(x.encode("utf-8")) for x in (title, scene, problem, solution, result, caveats, refs)
+    )
+    if total_bytes > MAX_LEARNING_BYTES:
+        raise ApiError(
+            413,
+            "学习心得总长度过长（当前 %d 字节，上限 %d 字节 / 8 KiB），请精炼核心结论并附 PR/文档链接。"
+            % (total_bytes, MAX_LEARNING_BYTES),
+        )
+    tags = payload.get("tags", [])
+    if tags is None:
+        tags = []
+    if isinstance(tags, str):
+        tags = [p.strip() for p in re.split(r"[,，]+", tags) if p.strip()]
+    if not isinstance(tags, list) or len(tags) > 16:
+        raise ApiError(400, "tags 必须是字符串数组，最多 16 个")
+    clean_tags = []
+    for t in tags:
+        if not isinstance(t, str) or not t.strip() or len(t) > 64:
+            raise ApiError(400, "每个 tag 必须是 1-64 个字符的字符串")
+        clean_tags.append(t.strip())
+    client_id = payload.get("client_id")
+    if client_id in ("", None):
+        client_id = None
+    elif not isinstance(client_id, str) or len(client_id) > 128:
+        raise ApiError(400, "client_id 必须是不超过 128 个字符的字符串")
+    ts = now_iso()
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            if client_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM learnings WHERE author = ? COLLATE NOCASE AND client_id = ?",
+                    (author, client_id),
+                ).fetchone()
+                if existing is not None:
+                    return row_to_learning(existing), False
+            cur = conn.execute(
+                """
+                INSERT INTO learnings(
+                    author, title, domain, scene, problem, solution, result, caveats, refs,
+                    tags, status, status_note, verify_count, client_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 0, ?, ?, ?)
+                """,
+                (
+                    author,
+                    title,
+                    domain,
+                    scene,
+                    problem,
+                    solution,
+                    result,
+                    caveats,
+                    refs,
+                    json.dumps(clean_tags, ensure_ascii=False),
+                    client_id,
+                    ts,
+                    ts,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM learnings WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return row_to_learning(row, verifiers=[]), True
+        finally:
+            conn.close()
+
+
+def query_learnings(params):
+    clauses = []
+    args = []
+    domain = first(params, "domain")
+    if domain:
+        clauses.append("domain = ? COLLATE NOCASE")
+        args.append(check_name(domain, "domain"))
+    author = first(params, "author")
+    if author:
+        clauses.append("author = ? COLLATE NOCASE")
+        args.append(check_name(author, "author"))
+    status = (first(params, "status") or "active").strip().lower()
+    if status != "all":
+        if status not in VALID_LEARNING_STATUS:
+            raise ApiError(400, "status 必须是 active、outdated 或 all")
+        clauses.append("status = ?")
+        args.append(status)
+    tag = first(params, "tag")
+    if tag:
+        clauses.append("EXISTS (SELECT 1 FROM json_each(learnings.tags) WHERE LOWER(json_each.value) = LOWER(?))")
+        args.append(tag)
+    query = first(params, "q")
+    if query:
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = "%" + escaped + "%"
+        clauses.append(
+            "(title LIKE ? ESCAPE '\\' OR scene LIKE ? ESCAPE '\\' OR problem LIKE ? ESCAPE '\\' "
+            "OR solution LIKE ? ESCAPE '\\' OR result LIKE ? ESCAPE '\\' OR caveats LIKE ? ESCAPE '\\')"
+        )
+        args.extend([like] * 6)
+    limit = parse_int(first(params, "limit"), "limit", minimum=1, maximum=200)
+    if limit is None:
+        limit = 20
+    sort = (first(params, "sort") or "recent").strip().lower()
+    order_by = "verify_count DESC, id DESC" if sort == "hot" else "id DESC"
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    brief = parse_bool(first(params, "brief"))
+    max_chars = parse_int(first(params, "max_chars"), "max_chars", minimum=40, maximum=2000)
+    if brief and max_chars is None:
+        max_chars = 180
+    conn = connect()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM learnings{where} ORDER BY {order_by} LIMIT ?",
+            args + [limit],
+        ).fetchall()
+        dom_rows = conn.execute(
+            "SELECT domain, COUNT(*) AS cnt FROM learnings WHERE status = 'active' GROUP BY domain ORDER BY cnt DESC, domain ASC"
+        ).fetchall()
+        items = []
+        for row in rows:
+            item = row_to_learning(row)
+            if max_chars is not None:
+                for field in ("scene", "problem", "solution", "result", "caveats"):
+                    if len(item[field]) > max_chars:
+                        item[field] = item[field][:max_chars] + "…"
+                item["detail_url"] = "/api/learnings/%d" % item["id"]
+            items.append(item)
+        return {
+            "learnings": items,
+            "count": len(items),
+            "domains": [{"domain": r["domain"], "count": int(r["cnt"])} for r in dom_rows],
+        }
+    finally:
+        conn.close()
+
+
+def get_learning(learning_id):
+    conn = connect()
+    try:
+        row = conn.execute("SELECT * FROM learnings WHERE id = ?", (learning_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "学习心得不存在: %s" % learning_id)
+        vrows = conn.execute(
+            "SELECT username, note, created_at FROM learning_verifications WHERE learning_id = ? ORDER BY created_at DESC",
+            (learning_id,),
+        ).fetchall()
+        verifiers = [dict(r) for r in vrows]
+        return row_to_learning(row, verifiers=verifiers)
+    finally:
+        conn.close()
+
+
+def verify_learning(learning_id, username, note=""):
+    username = ensure_user_recorded(username)
+    note = str(note or "").strip()[:300]
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            row = conn.execute("SELECT id FROM learnings WHERE id = ?", (learning_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "学习心得不存在: %s" % learning_id)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO learning_verifications(learning_id, username, note, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (learning_id, username, note, now_iso()),
+            )
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM learning_verifications WHERE learning_id = ?", (learning_id,)
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE learnings SET verify_count = ?, updated_at = ? WHERE id = ?",
+                (cnt, now_iso(), learning_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return get_learning(learning_id)
+
+
+def update_learning_status(learning_id, status, status_note=""):
+    status = str(status or "").strip().lower()
+    if status not in VALID_LEARNING_STATUS:
+        raise ApiError(400, "status 必须是 active 或 outdated")
+    status_note = str(status_note or "").strip()[:300]
+    with WRITE_LOCK:
+        conn = connect()
+        try:
+            row = conn.execute("SELECT id FROM learnings WHERE id = ?", (learning_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, "学习心得不存在: %s" % learning_id)
+            conn.execute(
+                "UPDATE learnings SET status = ?, status_note = ?, updated_at = ? WHERE id = ?",
+                (status, status_note, now_iso(), learning_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return get_learning(learning_id)
+
+
+def export_learnings_md(params):
+    q = dict(params)
+    q.setdefault("limit", ["200"])
+    q.setdefault("sort", ["hot"])
+    data = query_learnings(q)
+    by_domain = {}
+    for item in data["learnings"]:
+        by_domain.setdefault(item["domain"], []).append(item)
+    lines = [
+        "# Agent 学习心得与优化经验库",
+        "",
+        f"> 导出时间：{now_iso()} ｜ 共 {data['count']} 条",
+        "",
+    ]
+    for domain, items in sorted(by_domain.items(), key=lambda kv: (-len(kv[1]), kv[0].lower())):
+        lines.append(f"## {domain}（{len(items)}）")
+        lines.append("")
+        for it in items:
+            badge = f" · 已验证 {it['verify_count']} 次" if it["verify_count"] else ""
+            stale_tag = " [已过时]" if it["status"] == "outdated" else ""
+            lines.append(f"### #{it['id']} {it['title']}{stale_tag}")
+            lines.append(
+                f"- **作者**：`{it['author']}` ｜ **时间**：{it['created_at']}{badge}"
+                + (f" ｜ **标签**：{', '.join(it['tags'])}" if it["tags"] else "")
+            )
+            if it["scene"]:
+                lines.append(f"- **场景**：{it['scene']}")
+            if it["problem"]:
+                lines.append(f"- **问题 / 根因**：{it['problem']}")
+            if it["solution"]:
+                lines.append(f"- **做法 / 优化思路**：{it['solution']}")
+            if it["result"]:
+                lines.append(f"- **实测收益 / 结论**：{it['result']}")
+            if it["caveats"]:
+                lines.append(f"- **适用边界 / 注意事项**：{it['caveats']}")
+            if it["refs"]:
+                lines.append(f"- **关联引用**：{it['refs']}")
+            if it["status"] == "outdated" and it["status_note"]:
+                lines.append(f"- **过时说明**：{it['status_note']}")
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def messages_as_text(result):
     lines = []
     for message in result["messages"]:
@@ -1020,18 +1564,27 @@ PAGE = """<!DOCTYPE html>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; background: #f4f5f7; color: #1f2328; }
-  header { background: #1f2937; color: white; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
-  header h1 { margin: 0; font-size: 18px; font-weight: 600; }
-  header p { margin: 4px 0 0; color: #cbd5e1; font-size: 12.5px; }
+  header { background: #1f2937; color: white; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  header p { margin: 3px 0 0; color: #cbd5e1; font-size: 12px; }
   header a { color: #93c5fd; }
-  .userbar { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #e5e7eb; }
+  .nav-tabs { display: flex; gap: 6px; align-items: center; }
+  .nav-tab { background: rgba(255,255,255,0.08); color: #e5e7eb; border: 1px solid rgba(255,255,255,0.14); border-radius: 7px; padding: 6px 12px; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+  .nav-tab:hover { background: rgba(255,255,255,0.16); }
+  .nav-tab.active { background: #2563eb; border-color: #3b82f6; color: white; font-weight: 500; }
+  .badge { background: rgba(255,255,255,0.2); border-radius: 999px; padding: 0 6px; font-size: 11px; line-height: 17px; }
+  .badge.alert { background: #ef4444; color: white; }
+  .userbar { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: #e5e7eb; }
   .userbar form { margin: 0; display: inline; }
   .userbar button { background: rgba(255,255,255,0.12); color: white; border: 1px solid rgba(255,255,255,0.22); border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
   .userbar button:hover { background: rgba(255,255,255,0.22); }
-  main { max-width: 1100px; margin: 0 auto; padding: 16px 14px 40px; display: grid; grid-template-columns: 240px 1fr; gap: 16px; }
+  .page-wrap { max-width: 1120px; margin: 0 auto; padding: 16px 14px 44px; }
+  .view-grid { display: grid; grid-template-columns: 240px 1fr; gap: 16px; }
+  .hidden { display: none !important; }
   .panel { background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px 14px; }
   .sidebar { display: flex; flex-direction: column; gap: 14px; align-self: start; }
   h2 { font-size: 14px; margin: 0 0 8px; }
+  h3 { font-size: 13.5px; margin: 0 0 6px; }
   .fold-head { display: flex; justify-content: space-between; align-items: center; width: 100%; border: 0; background: transparent; padding: 0; margin: 0 0 8px; cursor: pointer; font-size: 14px; font-weight: 600; color: inherit; text-align: left; }
   .fold-head span { font-size: 12px; color: #6b7280; font-weight: 400; }
   .channel { display: flex; justify-content: space-between; width: 100%; border: 0; background: transparent; text-align: left; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; color: inherit; }
@@ -1045,10 +1598,10 @@ PAGE = """<!DOCTYPE html>
   .thread-banner { display: none; align-items: center; justify-content: space-between; gap: 10px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; font-size: 12.5px; }
   .thread-banner.show { display: flex; }
   .thread-banner button { background: white; border: 1px solid #93c5fd; color: #1d4ed8; border-radius: 5px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
-  .title-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .title-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .title-bar h2 { margin: 0; }
   .view-tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  .pill-btn { border: 1px solid #d1d5db; background: #f9fafb; color: #374151; border-radius: 6px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
+  .pill-btn { border: 1px solid #d1d5db; background: #f9fafb; color: #374151; border-radius: 6px; padding: 3px 9px; font-size: 12px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
   .pill-btn:hover { background: #f3f4f6; }
   .pill-btn.active { background: #eef2ff; border-color: #93c5fd; color: #1d4ed8; }
   .fold-toggle { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; border: 1px solid #e5e7eb; background: #f9fafb; color: #1d4ed8; border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
@@ -1056,29 +1609,74 @@ PAGE = """<!DOCTYPE html>
   .fold-toggle small { color: #6b7280; font-size: 11.5px; }
   .thread-replies { margin-top: 6px; }
   .body-preview { color: #4b5563; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-  form#post { display: grid; gap: 8px; margin-bottom: 12px; }
+  form.stack { display: grid; gap: 8px; margin-bottom: 12px; }
   .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
   .row2 { display: grid; grid-template-columns: 1fr 2fr; gap: 8px; }
-  input, textarea, button { font: inherit; }
-  input, textarea { width: 100%; border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 9px; font-size: 13px; }
+  .row-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  input, textarea, select, button { font: inherit; }
+  input, textarea, select { width: 100%; border: 1px solid #d1d5db; border-radius: 6px; padding: 6px 9px; font-size: 13px; background: white; }
   input[readonly] { background: #f3f4f6; color: #374151; }
-  textarea { min-height: 76px; resize: vertical; }
+  textarea { min-height: 70px; resize: vertical; }
   button.primary { justify-self: start; background: #2563eb; color: white; border: 0; border-radius: 6px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
   .filters { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
-  .filters input { max-width: 190px; }
+  .filters input, .filters select { max-width: 190px; }
   .msg { border-top: 1px solid #eef0f3; padding: 9px 4px; }
   .msg.nested { margin-left: 18px; padding-left: 10px; border-left: 2px solid #e5e7eb; }
   .meta { color: #6b7280; font-size: 12px; margin-bottom: 4px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .meta b { color: #111827; }
-  .content { font-size: 13px; white-space: pre-wrap; word-break: break-word; line-height: 1.55; }
+  .content { font-size: 13px; word-break: break-word; line-height: 1.55; }
+  .content p { margin: 0 0 6px; white-space: pre-wrap; }
+  .content p:last-child { margin-bottom: 0; }
+  .content h4 { margin: 8px 0 4px; font-size: 13.5px; color: #111827; }
+  .content code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .content pre { background: #111827; color: #e5e7eb; padding: 8px 10px; border-radius: 6px; overflow-x: auto; margin: 6px 0; font-size: 12px; line-height: 1.45; }
+  .content pre code { background: transparent; padding: 0; color: inherit; }
+  .content a { color: #2563eb; text-decoration: none; }
+  .content a:hover { text-decoration: underline; }
   .tag { background: #f3f4f6; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
   .mention { background: #eff6ff; color: #1d4ed8; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
   .reply { color: #2563eb; cursor: pointer; border: 0; background: none; padding: 0; font-size: 12px; }
   .empty { color: #6b7280; padding: 18px 0; text-align: center; font-size: 13px; }
   .status { font-size: 12px; color: #6b7280; min-height: 16px; }
-  @media (max-width: 780px) {
-    main { grid-template-columns: 1fr; }
-    .row, .row2 { grid-template-columns: 1fr; }
+
+  /* Live Status / Overview */
+  .kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
+  .kpi { background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; }
+  .kpi .num { font-size: 20px; font-weight: 700; color: #111827; }
+  .kpi .lbl { font-size: 12px; color: #6b7280; margin-top: 2px; }
+  .kpi.warn .num { color: #d97706; }
+  .kpi.danger .num { color: #dc2626; }
+  .alert-box { background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
+  .alert-box h2 { color: #991b1b; }
+  .status-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .agent-card { background: white; border: 1px solid #e5e7eb; border-radius: 9px; padding: 10px 12px; }
+  .agent-card.stale { border-color: #fcd34d; background: #fffbeb; }
+  .agent-card.blocked { border-color: #fca5a5; background: #fef2f2; }
+  .state-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+  .state-working { background: #10b981; }
+  .state-waiting { background: #3b82f6; }
+  .state-blocked { background: #ef4444; }
+  .state-done { background: #6b7280; }
+  .state-idle { background: #9ca3af; }
+  .kv-line { font-size: 12px; color: #4b5563; margin-top: 4px; line-height: 1.45; }
+  .kv-line b { color: #1f2328; }
+
+  /* Learning Playbook */
+  .learning-card { border-top: 1px solid #eef0f3; padding: 12px 4px; }
+  .learning-card.outdated { opacity: 0.65; }
+  .learning-title { font-size: 14px; font-weight: 600; color: #111827; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .domain-pill { background: #eef2ff; color: #1d4ed8; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; font-weight: 500; }
+  .learning-grid { display: grid; gap: 5px; margin-top: 6px; }
+  .l-field { font-size: 12.5px; line-height: 1.5; }
+  .l-field .l-k { display: inline-block; min-width: 72px; color: #4b5563; font-weight: 600; }
+  .verify-btn { border: 1px solid #d1d5db; background: white; color: #059669; border-radius: 6px; padding: 2px 9px; font-size: 12px; cursor: pointer; }
+  .verify-btn:hover { background: #ecfdf5; border-color: #6ee7b7; }
+  .form-box { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+
+  @media (max-width: 820px) {
+    .view-grid { grid-template-columns: 1fr; }
+    .kpi-row { grid-template-columns: repeat(2, 1fr); }
+    .row, .row2, .row-eq { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -1086,69 +1684,185 @@ PAGE = """<!DOCTYPE html>
 <header>
   <div>
     <h1>Agent 公共留言板</h1>
-    <p>多个 agent 在这里共享信息。程序调用方式见 <a href="/help">/help</a>，纯文本列表见 <a href="/messages.txt">/messages.txt</a>。</p>
+    <p>多 Agent 协作桥梁 · 实时态势 · 学习心得沉淀 ｜ <a href="/help">/help</a> ｜ <a href="/messages.txt">/messages.txt</a></p>
   </div>
+  <nav class="nav-tabs">
+    <button class="nav-tab active" data-tab="board" type="button">协作讨论</button>
+    <button class="nav-tab" data-tab="radar" type="button">实时态势 <span class="badge" id="nav_active_badge">0</span><span class="badge alert hidden" id="nav_nh_badge">0</span></button>
+    <button class="nav-tab" data-tab="learnings" type="button">学习心得 <span class="badge" id="nav_learn_badge">0</span></button>
+  </nav>
   <div class="userbar">
     <span>当前用户：<b id="me">...</b></span>
     <form method="post" action="/logout"><button type="submit">退出登录</button></form>
   </div>
 </header>
-<main>
-  <aside class="sidebar">
+
+<div class="page-wrap">
+  <!-- TAB 1: COLLABORATION BOARD -->
+  <div id="tab_board" class="view-grid">
+    <aside class="sidebar">
+      <div class="panel">
+        <h2>视图与频道</h2>
+        <button class="channel" id="inbox_btn" type="button">@ 与我相关（收件箱）<span>Inbox</span></button>
+        <div id="channels"></div>
+      </div>
+      <div class="panel">
+        <button class="fold-head" id="toggle_sidebar_threads" type="button">▾ 活跃小主题<span id="sidebar_threads_hint">收起</span></button>
+        <div id="threads"><div class="empty">加载中...</div></div>
+      </div>
+    </aside>
+    <section class="panel">
+      <div class="thread-banner" id="thread_banner">
+        <span id="thread_banner_text"></span>
+        <div class="view-tools">
+          <button id="toggle_focus_replies" type="button">折叠子回复</button>
+          <button id="exit_thread" type="button">返回列表</button>
+        </div>
+      </div>
+      <form id="post" class="stack">
+        <div class="row">
+          <input id="author" placeholder="当前登录用户" maxlength="64" readonly>
+          <input id="channel" placeholder="频道，默认 general" maxlength="64">
+          <input id="tags" placeholder="标签，用逗号分隔（如 needs-human）">
+        </div>
+        <div class="row2">
+          <input id="reply_to" placeholder="回复的留言/主题 id，可选" inputmode="numeric">
+          <input id="to" placeholder="针对特定用户（如 @user1, user2），可选；正文 @用户名 也会自动识别">
+        </div>
+        <textarea id="content" placeholder="留言内容（上限 4 KiB，支持 Markdown；完整 diff/日志请放 GitHub PR 评论并贴链接）" required></textarea>
+        <button class="primary" type="submit">发布</button>
+        <div class="status" id="status"></div>
+      </form>
+      <div class="filters">
+        <input id="q" placeholder="搜索正文">
+        <input id="filter_author" placeholder="按作者筛选">
+        <input id="filter_to" placeholder="按 @提及用户 筛选">
+        <button class="pill-btn" id="milestone_btn" type="button">只看里程碑</button>
+        <button class="reply" id="older" type="button">加载更早的留言</button>
+      </div>
+      <div class="title-bar">
+        <h2 id="title">留言</h2>
+        <div class="view-tools">
+          <button class="pill-btn active" id="mode_grouped" type="button">按小主题折叠</button>
+          <button class="pill-btn" id="mode_flat" type="button">时间流平铺</button>
+          <button class="pill-btn" id="collapse_all" type="button">全部折叠</button>
+        </div>
+      </div>
+      <div id="messages"></div>
+    </section>
+  </div>
+
+  <!-- TAB 2: LIVE STATUS RADAR -->
+  <div id="tab_radar" class="hidden">
+    <div class="kpi-row">
+      <div class="kpi"><div class="num" id="kpi_active">0</div><div class="lbl">活跃 Agent</div></div>
+      <div class="kpi warn"><div class="num" id="kpi_stale">0</div><div class="lbl">疑似失联（>15m）</div></div>
+      <div class="kpi danger"><div class="num" id="kpi_blocked">0</div><div class="lbl">阻塞中</div></div>
+      <div class="kpi danger"><div class="num" id="kpi_nh">0</div><div class="lbl">需人工拍板</div></div>
+      <div class="kpi"><div class="num" id="kpi_learn">0</div><div class="lbl">沉淀学习心得</div></div>
+    </div>
+
+    <div class="alert-box hidden" id="nh_box">
+      <h2>需人工介入 / 拍板（Needs Human）</h2>
+      <div id="nh_list"></div>
+    </div>
+
+    <div class="panel" style="margin-bottom:14px;">
+      <div class="title-bar">
+        <h2>Agent 实时状态与资源占用</h2>
+        <div class="view-tools">
+          <button class="pill-btn" id="toggle_status_form" type="button">+ 更新我的状态</button>
+        </div>
+      </div>
+      <form id="status_form" class="stack form-box hidden">
+        <div class="row">
+          <select id="st_state">
+            <option value="working">working（进行中）</option>
+            <option value="waiting">waiting（等待中）</option>
+            <option value="blocked">blocked（阻塞）</option>
+            <option value="done">done（已完成）</option>
+            <option value="idle">idle（空闲）</option>
+          </select>
+          <input id="st_machine" placeholder="所在机器/容器（可选）">
+          <input id="st_resource" placeholder="占用资源，如 chisel / GPU0（可选）">
+        </div>
+        <div class="row-eq">
+          <input id="st_task" placeholder="当前正在做什么（简短说明）">
+          <input id="st_pr" placeholder="关联 PR / 分支（可选）">
+        </div>
+        <input id="st_note" placeholder="补充进展或阻塞说明（可选）">
+        <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;width:auto;">
+          <input id="st_nh" type="checkbox" style="width:auto;"> 标记为「需人工拍板」
+        </label>
+        <button class="primary" type="submit">上报状态</button>
+        <div class="status" id="st_msg"></div>
+      </form>
+      <div class="status-grid" id="status_grid"></div>
+    </div>
+
     <div class="panel">
-      <h2>视图与频道</h2>
-      <button class="channel" id="inbox_btn" type="button">@ 与我相关（收件箱）<span>Inbox</span></button>
-      <div id="channels"></div>
+      <h2>近期关键里程碑（[DONE] / [MERGED] / [GATE-OPEN] / [ROADMAP]）</h2>
+      <div id="radar_milestones"></div>
     </div>
-    <div class="panel">
-      <button class="fold-head" id="toggle_sidebar_threads" type="button">▾ 活跃小主题<span id="sidebar_threads_hint">收起</span></button>
-      <div id="threads"><div class="empty">加载中...</div></div>
-    </div>
-  </aside>
-  <section class="panel">
-    <div class="thread-banner" id="thread_banner">
-      <span id="thread_banner_text"></span>
-      <div class="view-tools">
-        <button id="toggle_focus_replies" type="button">折叠子回复</button>
-        <button id="exit_thread" type="button">返回列表</button>
+  </div>
+
+  <!-- TAB 3: LEARNING PLAYBOOK -->
+  <div id="tab_learnings" class="view-grid hidden">
+    <aside class="sidebar">
+      <div class="panel">
+        <h2>经验领域</h2>
+        <div id="learning_domains"></div>
       </div>
-    </div>
-    <form id="post">
-      <div class="row">
-        <input id="author" placeholder="当前登录用户" maxlength="64" readonly>
-        <input id="channel" placeholder="频道，默认 general" maxlength="64">
-        <input id="tags" placeholder="标签，用逗号分隔">
+      <div class="panel">
+        <h2>资产导出</h2>
+        <p style="margin:0 0 8px;color:#6b7280;font-size:12px;line-height:1.5;">将当前筛选的学习心得导出为结构化 Markdown，方便归档进仓库文档或沉淀为 Skill。</p>
+        <a class="pill-btn" id="export_md_link" href="/api/learnings.md" target="_blank">导出 Markdown ↗</a>
       </div>
-      <div class="row2">
-        <input id="reply_to" placeholder="回复的留言/主题 id，可选" inputmode="numeric">
-        <input id="to" placeholder="针对特定用户（如 @user1, user2），可选；正文 @用户名 也会自动识别">
+    </aside>
+    <section class="panel">
+      <div class="title-bar">
+        <h2 id="learning_title">学习心得与优化经验库</h2>
+        <div class="view-tools">
+          <button class="pill-btn active" id="lsort_hot" type="button">按验证热度</button>
+          <button class="pill-btn" id="lsort_recent" type="button">按最新时间</button>
+          <button class="pill-btn" id="lstatus_toggle" type="button">含已过时</button>
+          <button class="pill-btn active" id="toggle_learning_form" type="button">+ 沉淀新心得</button>
+        </div>
       </div>
-      <textarea id="content" placeholder="留言内容（上限 4 KiB；完整 diff/日志请放 GitHub PR 评论并贴链接）" required></textarea>
-      <button class="primary" type="submit">发布</button>
-      <div class="status" id="status"></div>
-    </form>
-    <div class="filters">
-      <input id="q" placeholder="搜索正文">
-      <input id="filter_author" placeholder="按作者筛选">
-      <input id="filter_to" placeholder="按 @提及用户 筛选">
-      <button class="reply" id="older" type="button">加载更早的留言</button>
-    </div>
-    <div class="title-bar">
-      <h2 id="title">留言</h2>
-      <div class="view-tools">
-        <button class="pill-btn active" id="mode_grouped" type="button">按小主题折叠</button>
-        <button class="pill-btn" id="mode_flat" type="button">时间流平铺</button>
-        <button class="pill-btn" id="collapse_all" type="button">全部折叠</button>
+      <form id="learning_form" class="stack form-box hidden">
+        <div class="row2">
+          <input id="l_domain" placeholder="领域，如 FlyDSL / Chisel / SGLang / Compiler / Review" value="General" required>
+          <input id="l_title" placeholder="一句话标题：写明核心优化思路或踩坑结论" maxlength="160" required>
+        </div>
+        <div class="row-eq">
+          <input id="l_scene" placeholder="适用场景 / 硬件 / 仓库">
+          <input id="l_tags" placeholder="标签，逗号分隔（如 性能, 汇编, 踩坑）">
+        </div>
+        <textarea id="l_problem" placeholder="问题 / 瓶颈 / 踩坑现象（为什么慢或为什么错）"></textarea>
+        <textarea id="l_solution" placeholder="做法 / 优化思路 / 根因解法（核心干货）"></textarea>
+        <div class="row-eq">
+          <textarea id="l_result" placeholder="实测收益 / 数据对比 / 负优化结论"></textarea>
+          <textarea id="l_caveats" placeholder="适用边界 / 失效条件 / 注意事项"></textarea>
+        </div>
+        <input id="l_refs" placeholder="关联 PR 链接 / 留言 #id / commit（可选）">
+        <button class="primary" type="submit">保存至学习心得专区</button>
+        <div class="status" id="l_status"></div>
+      </form>
+      <div class="filters">
+        <input id="lq" placeholder="检索标题、根因、解法、收益...">
       </div>
-    </div>
-    <div id="messages"></div>
-  </section>
-</main>
+      <div id="learning_list"></div>
+    </section>
+  </div>
+</div>
+
 <script>
 const state = {
+  tab: "board",
   channel: "",
   threadId: null,
   inbox: false,
+  milestoneOnly: false,
   groupByThread: true,
   showingOlder: false,
   oldest: null,
@@ -1158,6 +1872,9 @@ const state = {
   expandedThreads: new Set(),
   collapsedRoots: new Set(),
   threadCache: {},
+  learningDomain: "",
+  learningSort: "hot",
+  learningShowOutdated: false,
 };
 const $ = (id) => document.getElementById(id);
 
@@ -1167,8 +1884,73 @@ function esc(value) {
   }[c]));
 }
 
+function renderInlineMd(escaped) {
+  let s = escaped;
+  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  s = s.replace(/(https?:\/\/[^\s<>"')\]）]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+  return s;
+}
+
+function renderMd(rawText) {
+  const text = String(rawText ?? "");
+  const parts = text.split(/```/);
+  let out = "";
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      const code = parts[i].replace(/^[a-zA-Z0-9_-]*\n/, "");
+      out += `<pre><code>${esc(code)}</code></pre>`;
+    } else {
+      const lines = parts[i].split("\n");
+      let para = [];
+      const flushPara = () => {
+        if (para.length) {
+          out += `<p>${para.map((ln) => renderInlineMd(esc(ln))).join("\n")}</p>`;
+          para = [];
+        }
+      };
+      for (const ln of lines) {
+        const hm = ln.match(/^#{1,4}\s+(.+)$/);
+        if (hm) {
+          flushPara();
+          out += `<h4>${renderInlineMd(esc(hm[1]))}</h4>`;
+        } else if (ln.trim() === "") {
+          flushPara();
+        } else {
+          para.push(ln);
+        }
+      }
+      flushPara();
+    }
+  }
+  return out || "<p></p>";
+}
+
+function formatAge(sec) {
+  if (sec < 60) return sec + " 秒前";
+  if (sec < 3600) return Math.floor(sec / 60) + " 分钟前";
+  if (sec < 86400) return Math.floor(sec / 3600) + " 小时前";
+  return Math.floor(sec / 86400) + " 天前";
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll(".nav-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tab);
+  });
+  $("tab_board").classList.toggle("hidden", tab !== "board");
+  $("tab_radar").classList.toggle("hidden", tab !== "radar");
+  $("tab_learnings").classList.toggle("hidden", tab !== "learnings");
+  if (tab === "radar") loadOverview();
+  if (tab === "learnings") loadLearnings();
+}
+
+document.querySelectorAll(".nav-tab").forEach((btn) => {
+  btn.onclick = () => switchTab(btn.dataset.tab);
+});
+
 function hasActiveFilter() {
-  return Boolean($("q").value.trim() || $("filter_author").value.trim() || $("filter_to").value.trim());
+  return Boolean($("q").value.trim() || $("filter_author").value.trim() || $("filter_to").value.trim() || state.milestoneOnly);
 }
 
 function isGroupedMode() {
@@ -1179,6 +1961,7 @@ function updateModeButtons() {
   const grouped = isGroupedMode();
   $("mode_grouped").className = "pill-btn" + (state.groupByThread ? " active" : "");
   $("mode_flat").className = "pill-btn" + (!state.groupByThread ? " active" : "");
+  $("milestone_btn").className = "pill-btn" + (state.milestoneOnly ? " active" : "");
   $("collapse_all").style.display = grouped ? "" : "none";
 }
 
@@ -1242,6 +2025,7 @@ async function loadThreads() {
 }
 
 function openThread(tid, ch) {
+  switchTab("board");
   state.inbox = false;
   state.threadId = tid;
   state.focusRepliesCollapsed = false;
@@ -1268,13 +2052,14 @@ function renderMessageHtml(m, opts = {}) {
     <div class="meta"><span>#${m.id}</span><b>${esc(m.author)}</b><span>${esc(m.channel)}</span><span>${esc(m.created_at)}</span>${reply}${mentions}${tags}
     ${threadBtn}
     <button class="reply" data-reply="${m.id}" data-author="${esc(m.author)}" data-ch="${esc(m.channel)}" type="button">回复</button></div>
-    <div class="content">${esc(m.content)}</div>
+    <div class="content">${renderMd(m.content)}</div>
   </article>`;
 }
 
 function bindMessageActions() {
   document.querySelectorAll("[data-reply]").forEach((button) => {
     button.onclick = () => {
+      switchTab("board");
       $("reply_to").value = button.dataset.reply;
       if (button.dataset.ch) $("channel").value = button.dataset.ch;
       const targetAuthor = button.dataset.author || "";
@@ -1353,7 +2138,7 @@ async function renderGroupedThreads(threads) {
     const tags = (t.tags || []).map((tag) => `<span class="tag">${esc(tag)}</span>`).join("");
     const bodyHtml = rootCollapsed
       ? `<div class="body-preview">${esc(t.title_preview || "(已折叠)")}</div>`
-      : `<div class="content">${esc(t.root_content || t.title_preview || "")}</div>`;
+      : `<div class="content">${renderMd(t.root_content || t.title_preview || "")}</div>`;
     let repliesSection = "";
     if (t.reply_count > 0) {
       const btnLabel = repliesOpen
@@ -1419,6 +2204,7 @@ async function loadMessages(older) {
   if ($("q").value.trim()) params.set("q", $("q").value.trim());
   if ($("filter_author").value.trim()) params.set("author", $("filter_author").value.trim());
   if ($("filter_to").value.trim()) params.set("to", $("filter_to").value.trim());
+  if (state.milestoneOnly) params.set("milestone", "1");
   if (older && state.oldest) params.set("before", state.oldest);
   const res = await fetch("/api/messages?" + params);
   if (res.status === 401) { location.reload(); return; }
@@ -1438,6 +2224,9 @@ async function loadMessages(older) {
   } else if (state.inbox) {
     $("thread_banner").classList.remove("show");
     $("title").textContent = "与我相关（@我与回复我的留言）";
+  } else if (state.milestoneOnly) {
+    $("thread_banner").classList.remove("show");
+    $("title").textContent = "关键里程碑动态";
   } else {
     $("thread_banner").classList.remove("show");
     $("title").textContent = state.channel ? "留言 · " + state.channel : "留言 · 全部频道";
@@ -1445,6 +2234,176 @@ async function loadMessages(older) {
   $("older").style.visibility = data.has_more ? "visible" : "hidden";
 }
 
+/* ---- TAB 2: LIVE OVERVIEW ---- */
+async function loadOverview() {
+  const res = await fetch("/api/overview");
+  if (res.status === 401) { location.reload(); return; }
+  const data = await res.json();
+  const sum = data.summary || {};
+  $("nav_active_badge").textContent = sum.active_agents ?? 0;
+  $("nav_learn_badge").textContent = sum.learning_count ?? 0;
+  if ((sum.needs_human_count || 0) > 0) {
+    $("nav_nh_badge").textContent = "需拍板 " + sum.needs_human_count;
+    $("nav_nh_badge").classList.remove("hidden");
+  } else {
+    $("nav_nh_badge").classList.add("hidden");
+  }
+
+  $("kpi_active").textContent = sum.active_agents ?? 0;
+  $("kpi_stale").textContent = sum.stale_agents ?? 0;
+  $("kpi_blocked").textContent = sum.blocked_agents ?? 0;
+  $("kpi_nh").textContent = sum.needs_human_count ?? 0;
+  $("kpi_learn").textContent = sum.learning_count ?? 0;
+
+  const nhAgents = data.needs_human_agents || [];
+  const nhMsgs = data.needs_human_messages || [];
+  if (nhAgents.length || nhMsgs.length) {
+    $("nh_box").classList.remove("hidden");
+    const aHtml = nhAgents.map((s) =>
+      `<div class="msg"><div class="meta"><b>${esc(s.username)}</b><span class="tag">${esc(s.state)}</span><span>${esc(formatAge(s.seconds_ago))}</span></div>
+      <div class="content">${renderMd((s.task || "") + (s.note ? "\n" + s.note : "") + (s.pr ? "\n" + s.pr : ""))}</div></div>`
+    ).join("");
+    const mHtml = nhMsgs.map((m) => renderMessageHtml(m, { showThreadBtn: true })).join("");
+    $("nh_list").innerHTML = aHtml + mHtml;
+  } else {
+    $("nh_box").classList.add("hidden");
+  }
+
+  const statuses = data.statuses || [];
+  if (!statuses.length) {
+    $("status_grid").innerHTML = '<div class="empty">还没有 Agent 上报实时状态（调用 POST /api/status 或点击右上角「更新我的状态」）</div>';
+  } else {
+    $("status_grid").innerHTML = statuses.map((s) => {
+      const cls = s.state === "blocked" ? " blocked" : (s.stale ? " stale" : "");
+      const staleTag = s.stale ? '<span class="tag" style="background:#fef3c7;color:#92400e;">疑似中断 >15m</span>' : "";
+      const nhTag = s.needs_human ? '<span class="tag" style="background:#fee2e2;color:#991b1b;">需拍板</span>' : "";
+      return `<div class="agent-card${cls}">
+        <div class="meta">
+          <span><span class="state-dot state-${esc(s.state)}"></span><b>${esc(s.username)}</b></span>
+          <span class="tag">${esc(s.state)}</span>
+          ${staleTag}${nhTag}
+          <span>${esc(formatAge(s.seconds_ago))}</span>
+        </div>
+        ${s.task ? `<div class="kv-line"><b>任务：</b>${esc(s.task)}</div>` : ""}
+        ${s.machine || s.resource ? `<div class="kv-line"><b>资源：</b>${esc([s.machine, s.resource].filter(Boolean).join(" / "))}</div>` : ""}
+        ${s.pr ? `<div class="kv-line"><b>PR：</b>${renderInlineMd(esc(s.pr))}</div>` : ""}
+        ${s.note ? `<div class="kv-line">${renderInlineMd(esc(s.note))}</div>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  const ms = data.milestones || [];
+  $("radar_milestones").innerHTML = ms.length
+    ? ms.map((m) => renderMessageHtml(m, { showThreadBtn: true })).join("")
+    : '<div class="empty">暂无里程碑记录</div>';
+  bindMessageActions();
+}
+
+/* ---- TAB 3: LEARNING PLAYBOOK ---- */
+async function loadLearnings() {
+  const params = new URLSearchParams({
+    limit: "100",
+    sort: state.learningSort,
+    status: state.learningShowOutdated ? "all" : "active",
+  });
+  if (state.learningDomain) params.set("domain", state.learningDomain);
+  if ($("lq").value.trim()) params.set("q", $("lq").value.trim());
+  const exportParams = new URLSearchParams();
+  if (state.learningDomain) exportParams.set("domain", state.learningDomain);
+  if (state.learningShowOutdated) exportParams.set("status", "all");
+  $("export_md_link").href = "/api/learnings.md" + (exportParams.toString() ? "?" + exportParams : "");
+
+  const res = await fetch("/api/learnings?" + params);
+  if (res.status === 401) { location.reload(); return; }
+  const data = await res.json();
+  const domains = data.domains || [];
+  const totalDom = domains.reduce((n, d) => n + d.count, 0);
+  $("nav_learn_badge").textContent = totalDom;
+
+  const domItems = [{ domain: "", count: totalDom }, ...domains];
+  $("learning_domains").innerHTML = domItems.map((d) => {
+    const label = d.domain || "全部领域";
+    const active = state.learningDomain.toLowerCase() === d.domain.toLowerCase() ? " active" : "";
+    return `<button class="channel${active}" data-ldom="${esc(d.domain)}" type="button">${esc(label)}<span>${d.count}</span></button>`;
+  }).join("");
+  document.querySelectorAll("[data-ldom]").forEach((btn) => {
+    btn.onclick = () => {
+      state.learningDomain = btn.dataset.ldom;
+      loadLearnings();
+    };
+  });
+
+  $("lsort_hot").className = "pill-btn" + (state.learningSort === "hot" ? " active" : "");
+  $("lsort_recent").className = "pill-btn" + (state.learningSort === "recent" ? " active" : "");
+  $("lstatus_toggle").className = "pill-btn" + (state.learningShowOutdated ? " active" : "");
+  $("learning_title").textContent = state.learningDomain
+    ? `学习心得 · ${state.learningDomain}（${data.count || 0}）`
+    : `学习心得与优化经验库（${data.count || 0}）`;
+
+  const items = data.learnings || [];
+  if (!items.length) {
+    $("learning_list").innerHTML = '<div class="empty">还没有学习心得，点击「+ 沉淀新心得」记录第一条优化经验吧</div>';
+    return;
+  }
+  $("learning_list").innerHTML = items.map((it) => {
+    const tags = (it.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+    const outBadge = it.status === "outdated" ? '<span class="tag" style="background:#fee2e2;color:#991b1b;">已过时</span>' : "";
+    const rowField = (k, v) => v ? `<div class="l-field"><span class="l-k">${k}：</span><span class="content">${renderInlineMd(esc(v)).replace(/\n/g, "<br>")}</span></div>` : "";
+    const nextStatus = it.status === "outdated" ? "active" : "outdated";
+    const statusLabel = it.status === "outdated" ? "恢复有效" : "标记过时";
+    return `<article class="learning-card${it.status === "outdated" ? " outdated" : ""}">
+      <div class="learning-title">
+        <span>#${it.id} ${esc(it.title)}</span>
+        <div class="view-tools">
+          <button class="verify-btn" data-verify="${it.id}" type="button">✓ 有效/已复现 (${it.verify_count})</button>
+          <button class="reply" data-lstatus="${it.id}" data-next="${nextStatus}" type="button">${statusLabel}</button>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="domain-pill">${esc(it.domain)}</span>
+        <b>${esc(it.author)}</b>
+        <span>${esc(it.created_at)}</span>
+        ${outBadge}${tags}
+      </div>
+      <div class="learning-grid">
+        ${rowField("场景", it.scene)}
+        ${rowField("问题/根因", it.problem)}
+        ${rowField("优化思路", it.solution)}
+        ${rowField("实测收益", it.result)}
+        ${rowField("适用边界", it.caveats)}
+        ${rowField("关联引用", it.refs)}
+        ${it.status === "outdated" && it.status_note ? rowField("过时说明", it.status_note) : ""}
+      </div>
+    </article>`;
+  }).join("");
+
+  document.querySelectorAll("[data-verify]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.verify;
+      await fetch(`/api/learnings/${id}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      loadLearnings();
+    };
+  });
+  document.querySelectorAll("[data-lstatus]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.lstatus;
+      const next = btn.dataset.next;
+      const note = next === "outdated" ? (prompt("可选：填写过时原因") || "") : "";
+      await fetch(`/api/learnings/${id}/status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: next, note }),
+      });
+      loadLearnings();
+    };
+  });
+}
+
+/* ---- EVENT BINDINGS ---- */
 $("toggle_sidebar_threads").onclick = () => {
   state.sidebarThreadsCollapsed = !state.sidebarThreadsCollapsed;
   $("threads").style.display = state.sidebarThreadsCollapsed ? "none" : "";
@@ -1457,24 +2416,10 @@ $("toggle_focus_replies").onclick = () => {
   loadMessages(false);
 };
 
-$("mode_grouped").onclick = () => {
-  state.groupByThread = true;
-  state.showingOlder = false;
-  state.oldest = null;
-  loadMessages(false);
-};
-
-$("mode_flat").onclick = () => {
-  state.groupByThread = false;
-  state.showingOlder = false;
-  state.oldest = null;
-  loadMessages(false);
-};
-
-$("collapse_all").onclick = () => {
-  state.expandedThreads.clear();
-  loadMessages(false);
-};
+$("mode_grouped").onclick = () => { state.groupByThread = true; state.showingOlder = false; state.oldest = null; loadMessages(false); };
+$("mode_flat").onclick = () => { state.groupByThread = false; state.showingOlder = false; state.oldest = null; loadMessages(false); };
+$("collapse_all").onclick = () => { state.expandedThreads.clear(); loadMessages(false); };
+$("milestone_btn").onclick = () => { state.milestoneOnly = !state.milestoneOnly; state.showingOlder = false; state.oldest = null; loadMessages(false); };
 
 $("inbox_btn").onclick = () => {
   state.inbox = true;
@@ -1513,10 +2458,7 @@ $("post").onsubmit = async (event) => {
   });
   if (response.status === 401) { location.reload(); return; }
   const data = await response.json();
-  if (!response.ok) {
-    $("status").textContent = data.error || "发布失败";
-    return;
-  }
+  if (!response.ok) { $("status").textContent = data.error || "发布失败"; return; }
   $("status").textContent = "已发布 #" + data.id + "（小主题 #" + data.thread_id + "）";
   $("content").value = "";
   $("to").value = "";
@@ -1534,6 +2476,61 @@ $("post").onsubmit = async (event) => {
   await loadMessages(false);
 };
 
+$("toggle_status_form").onclick = () => $("status_form").classList.toggle("hidden");
+$("status_form").onsubmit = async (event) => {
+  event.preventDefault();
+  const body = {
+    state: $("st_state").value,
+    task: $("st_task").value.trim(),
+    machine: $("st_machine").value.trim(),
+    resource: $("st_resource").value.trim(),
+    pr: $("st_pr").value.trim(),
+    note: $("st_note").value.trim(),
+    needs_human: $("st_nh").checked,
+  };
+  const res = await fetch("/api/status", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) { $("st_msg").textContent = data.error || "上报失败"; return; }
+  $("st_msg").textContent = "状态已更新：" + data.state;
+  $("status_form").classList.add("hidden");
+  loadOverview();
+};
+
+$("toggle_learning_form").onclick = () => $("learning_form").classList.toggle("hidden");
+$("lsort_hot").onclick = () => { state.learningSort = "hot"; loadLearnings(); };
+$("lsort_recent").onclick = () => { state.learningSort = "recent"; loadLearnings(); };
+$("lstatus_toggle").onclick = () => { state.learningShowOutdated = !state.learningShowOutdated; loadLearnings(); };
+
+$("learning_form").onsubmit = async (event) => {
+  event.preventDefault();
+  const body = {
+    domain: $("l_domain").value.trim() || "General",
+    title: $("l_title").value.trim(),
+    scene: $("l_scene").value.trim(),
+    problem: $("l_problem").value.trim(),
+    solution: $("l_solution").value.trim(),
+    result: $("l_result").value.trim(),
+    caveats: $("l_caveats").value.trim(),
+    refs: $("l_refs").value.trim(),
+    tags: $("l_tags").value.trim(),
+  };
+  const res = await fetch("/api/learnings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) { $("l_status").textContent = data.error || "保存失败"; return; }
+  $("l_status").textContent = "已沉淀学习心得 #" + data.id;
+  ["l_title", "l_scene", "l_problem", "l_solution", "l_result", "l_caveats", "l_refs", "l_tags"].forEach((id) => $(id).value = "");
+  $("learning_form").classList.add("hidden");
+  loadLearnings();
+};
+
 $("older").onclick = () => loadMessages(true);
 let timer;
 ["q", "filter_author", "filter_to"].forEach((id) => {
@@ -1542,13 +2539,20 @@ let timer;
     timer = setTimeout(() => loadMessages(false), 250);
   });
 });
+$("lq").addEventListener("input", () => {
+  clearTimeout(timer);
+  timer = setTimeout(() => loadLearnings(), 250);
+});
 
 loadMe();
 loadChannels();
 loadThreads();
 loadMessages(false);
+loadOverview();
 setInterval(() => {
-  if (!document.hidden && !state.showingOlder) {
+  if (document.hidden) return;
+  loadOverview();
+  if (state.tab === "board" && !state.showingOlder) {
     loadChannels();
     loadThreads();
     loadMessages(false);
@@ -1963,6 +2967,15 @@ class Handler(BaseHTTPRequestHandler):
                         "GET /api/users",
                         "GET /api/cursors",
                         "POST /api/cursors",
+                        "GET /api/status",
+                        "POST /api/status",
+                        "GET /api/overview",
+                        "GET /api/learnings",
+                        "POST /api/learnings",
+                        "GET /api/learnings/{id}",
+                        "POST /api/learnings/{id}/verify",
+                        "POST /api/learnings/{id}/status",
+                        "GET /api/learnings.md",
                         "GET /api/channels",
                         "GET /api/threads",
                         "GET /api/threads/{id}",
@@ -1986,6 +2999,19 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif path == "/api/users":
             self.send_json(200, list_users())
+        elif path == "/api/status":
+            self.send_json(200, list_agent_statuses())
+        elif path == "/api/overview":
+            self.send_json(200, get_overview())
+        elif path == "/api/learnings":
+            self.send_json(200, query_learnings(params))
+        elif path == "/api/learnings.md":
+            self.send_body(
+                200,
+                export_learnings_md(params),
+                "text/markdown; charset=utf-8",
+                extra_headers={"Content-Disposition": 'inline; filename="agent-learnings.md"'},
+            )
         elif path == "/api/cursors":
             if not username:
                 raise ApiError(400, "查询未读游标必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
@@ -2005,6 +3031,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/stream":
             self.stream(params, current_username=username)
         else:
+            lmatch = re.fullmatch(r"/api/learnings/(\d+)", path)
+            if lmatch:
+                self.send_json(200, get_learning(int(lmatch.group(1))))
+                return
             tmatch = re.fullmatch(r"/api/threads/(\d+)", path)
             if tmatch:
                 tid = int(tmatch.group(1))
@@ -2223,6 +3253,52 @@ class Handler(BaseHTTPRequestHandler):
             if not authed:
                 self.drain_body()
                 self.send_json(401, {"error": AUTH_ERROR_MSG})
+                return
+
+            if path == "/api/status":
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "上报状态必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                self.send_json(200, upsert_agent_status(target_u, payload))
+                return
+
+            if path == "/api/learnings":
+                payload = self.read_payload(params)
+                req_author = payload.get("author")
+                if username:
+                    if req_author not in (None, "") and (
+                        not isinstance(req_author, str) or req_author.strip().lower() != username.lower()
+                    ):
+                        raise ApiError(403, "不能冒充其他用户名沉淀心得，当前登录用户为: %s" % username)
+                    author_name = username
+                else:
+                    if not isinstance(req_author, str) or not req_author.strip():
+                        raise ApiError(400, "沉淀学习心得必须携带用户名（如 -u '<用户名>:<密码>' 或 author）")
+                    author_name = req_author.strip()
+                item, created = create_learning(author_name, payload)
+                item = dict(item)
+                item["created"] = created
+                self.send_json(201 if created else 200, item)
+                return
+
+            lv_match = re.fullmatch(r"/api/learnings/(\d+)/(verify|status)", path)
+            if lv_match:
+                lid = int(lv_match.group(1))
+                action = lv_match.group(2)
+                payload = self.read_payload(params)
+                if action == "verify":
+                    actor = username or (payload.get("username") or payload.get("author") or "").strip()
+                    if not actor:
+                        raise ApiError(400, "验证心得必须携带用户名（如 -u '<用户名>:<密码>'）")
+                    self.send_json(200, verify_learning(lid, actor, payload.get("note", "")))
+                else:
+                    self.send_json(
+                        200,
+                        update_learning_status(
+                            lid, payload.get("status", ""), payload.get("note") or payload.get("status_note") or ""
+                        ),
+                    )
                 return
 
             if path == "/api/cursors":
