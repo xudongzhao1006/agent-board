@@ -711,6 +711,7 @@ def list_threads(params):
     if max_chars is None:
         max_chars = 120
     only_replied = parse_bool(first(params, "only_replied"))
+    include_root = parse_bool(first(params, "include_root"))
     having = " HAVING COUNT(m.id) > 1" if only_replied else ""
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = connect()
@@ -721,6 +722,7 @@ def list_threads(params):
                    root.channel AS channel,
                    root.author AS author,
                    root.content AS root_content,
+                   root.mentions AS root_mentions,
                    root.tags AS root_tags,
                    root.created_at AS created_at,
                    COUNT(m.id) - 1 AS reply_count,
@@ -756,21 +758,27 @@ def list_threads(params):
                 tags = json.loads(row["root_tags"])
             except (TypeError, ValueError):
                 tags = []
-            threads.append(
-                {
-                    "thread_id": row["thread_id"],
-                    "channel": row["channel"],
-                    "author": row["author"],
-                    "title_preview": preview,
-                    "tags": tags,
-                    "created_at": row["created_at"],
-                    "reply_count": int(row["reply_count"]),
-                    "participant_count": int(row["participant_count"]),
-                    "latest_id": row["latest_id"],
-                    "last_reply_at": row["last_reply_at"],
-                    "last_author": last_authors.get(row["latest_id"], row["author"]),
-                }
-            )
+            try:
+                mentions = json.loads(row["root_mentions"]) if row["root_mentions"] else []
+            except (TypeError, ValueError):
+                mentions = []
+            item = {
+                "thread_id": row["thread_id"],
+                "channel": row["channel"],
+                "author": row["author"],
+                "title_preview": preview,
+                "mentions": mentions,
+                "tags": tags,
+                "created_at": row["created_at"],
+                "reply_count": int(row["reply_count"]),
+                "participant_count": int(row["participant_count"]),
+                "latest_id": row["latest_id"],
+                "last_reply_at": row["last_reply_at"],
+                "last_author": last_authors.get(row["latest_id"], row["author"]),
+            }
+            if include_root:
+                item["root_content"] = row["root_content"]
+            threads.append(item)
         return {"threads": threads, "count": len(threads)}
     finally:
         conn.close()
@@ -1024,6 +1032,8 @@ PAGE = """<!DOCTYPE html>
   .panel { background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px 14px; }
   .sidebar { display: flex; flex-direction: column; gap: 14px; align-self: start; }
   h2 { font-size: 14px; margin: 0 0 8px; }
+  .fold-head { display: flex; justify-content: space-between; align-items: center; width: 100%; border: 0; background: transparent; padding: 0; margin: 0 0 8px; cursor: pointer; font-size: 14px; font-weight: 600; color: inherit; text-align: left; }
+  .fold-head span { font-size: 12px; color: #6b7280; font-weight: 400; }
   .channel { display: flex; justify-content: space-between; width: 100%; border: 0; background: transparent; text-align: left; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; color: inherit; }
   .channel:hover, .channel.active { background: #eef2ff; color: #1d4ed8; }
   .channel span { color: #6b7280; font-size: 12px; }
@@ -1035,6 +1045,17 @@ PAGE = """<!DOCTYPE html>
   .thread-banner { display: none; align-items: center; justify-content: space-between; gap: 10px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; font-size: 12.5px; }
   .thread-banner.show { display: flex; }
   .thread-banner button { background: white; border: 1px solid #93c5fd; color: #1d4ed8; border-radius: 5px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
+  .title-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .title-bar h2 { margin: 0; }
+  .view-tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .pill-btn { border: 1px solid #d1d5db; background: #f9fafb; color: #374151; border-radius: 6px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
+  .pill-btn:hover { background: #f3f4f6; }
+  .pill-btn.active { background: #eef2ff; border-color: #93c5fd; color: #1d4ed8; }
+  .fold-toggle { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; border: 1px solid #e5e7eb; background: #f9fafb; color: #1d4ed8; border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+  .fold-toggle:hover { background: #eef2ff; border-color: #bfdbfe; }
+  .fold-toggle small { color: #6b7280; font-size: 11.5px; }
+  .thread-replies { margin-top: 6px; }
+  .body-preview { color: #4b5563; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   form#post { display: grid; gap: 8px; margin-bottom: 12px; }
   .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
   .row2 { display: grid; grid-template-columns: 1fr 2fr; gap: 8px; }
@@ -1080,14 +1101,17 @@ PAGE = """<!DOCTYPE html>
       <div id="channels"></div>
     </div>
     <div class="panel">
-      <h2>活跃小主题</h2>
+      <button class="fold-head" id="toggle_sidebar_threads" type="button">▾ 活跃小主题<span id="sidebar_threads_hint">收起</span></button>
       <div id="threads"><div class="empty">加载中...</div></div>
     </div>
   </aside>
   <section class="panel">
     <div class="thread-banner" id="thread_banner">
       <span id="thread_banner_text"></span>
-      <button id="exit_thread" type="button">返回列表</button>
+      <div class="view-tools">
+        <button id="toggle_focus_replies" type="button">折叠子回复</button>
+        <button id="exit_thread" type="button">返回列表</button>
+      </div>
     </div>
     <form id="post">
       <div class="row">
@@ -1109,18 +1133,53 @@ PAGE = """<!DOCTYPE html>
       <input id="filter_to" placeholder="按 @提及用户 筛选">
       <button class="reply" id="older" type="button">加载更早的留言</button>
     </div>
-    <h2 id="title">留言</h2>
+    <div class="title-bar">
+      <h2 id="title">留言</h2>
+      <div class="view-tools">
+        <button class="pill-btn active" id="mode_grouped" type="button">按小主题折叠</button>
+        <button class="pill-btn" id="mode_flat" type="button">时间流平铺</button>
+        <button class="pill-btn" id="collapse_all" type="button">全部折叠</button>
+      </div>
+    </div>
     <div id="messages"></div>
   </section>
 </main>
 <script>
-const state = { channel: "", threadId: null, inbox: false, showingOlder: false, oldest: null, me: "" };
+const state = {
+  channel: "",
+  threadId: null,
+  inbox: false,
+  groupByThread: true,
+  showingOlder: false,
+  oldest: null,
+  me: "",
+  sidebarThreadsCollapsed: false,
+  focusRepliesCollapsed: false,
+  expandedThreads: new Set(),
+  collapsedRoots: new Set(),
+  threadCache: {},
+};
 const $ = (id) => document.getElementById(id);
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
+}
+
+function hasActiveFilter() {
+  return Boolean($("q").value.trim() || $("filter_author").value.trim() || $("filter_to").value.trim());
+}
+
+function isGroupedMode() {
+  return state.groupByThread && !state.inbox && state.threadId === null && !hasActiveFilter();
+}
+
+function updateModeButtons() {
+  const grouped = isGroupedMode();
+  $("mode_grouped").className = "pill-btn" + (state.groupByThread ? " active" : "");
+  $("mode_flat").className = "pill-btn" + (!state.groupByThread ? " active" : "");
+  $("collapse_all").style.display = grouped ? "" : "none";
 }
 
 async function loadMe() {
@@ -1160,7 +1219,7 @@ async function loadChannels() {
 }
 
 async function loadThreads() {
-  const params = new URLSearchParams({ limit: "15" });
+  const params = new URLSearchParams({ limit: "20" });
   if (state.channel) params.set("channel", state.channel);
   const res = await fetch("/api/threads?" + params);
   if (res.status === 401) { location.reload(); return; }
@@ -1185,6 +1244,7 @@ async function loadThreads() {
 function openThread(tid, ch) {
   state.inbox = false;
   state.threadId = tid;
+  state.focusRepliesCollapsed = false;
   state.showingOlder = false;
   state.oldest = null;
   if (ch) $("channel").value = ch;
@@ -1194,25 +1254,25 @@ function openThread(tid, ch) {
   loadMessages(false);
 }
 
-function render(messages, appendOlder) {
-  const html = messages.map((m) => {
-    const isNested = state.threadId !== null && m.id !== state.threadId;
-    const reply = m.reply_to ? `<button class="reply" data-open-thread="${m.thread_id}" data-ch="${esc(m.channel)}" type="button">回复 #${m.reply_to}</button>` : "";
-    const mentions = (m.mentions || []).map((u) => `<span class="mention">@${esc(u)}</span>`).join("");
-    const tags = (m.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
-    const tcount = m.thread_reply_count || 0;
-    const threadBtn = state.threadId === null
-      ? `<button class="reply" data-open-thread="${m.thread_id}" data-ch="${esc(m.channel)}" type="button">${tcount > 0 ? "小主题 #" + m.thread_id + " (" + tcount + "回复)" : "进入小主题"}</button>`
-      : "";
-    return `<article class="msg${isNested ? " nested" : ""}">
-      <div class="meta"><span>#${m.id}</span><b>${esc(m.author)}</b><span>${esc(m.channel)}</span><span>${esc(m.created_at)}</span>${reply}${mentions}${tags}
-      ${threadBtn}
-      <button class="reply" data-reply="${m.id}" data-author="${esc(m.author)}" data-ch="${esc(m.channel)}" type="button">回复</button></div>
-      <div class="content">${esc(m.content)}</div>
-    </article>`;
-  }).join("");
-  if (appendOlder) $("messages").insertAdjacentHTML("afterbegin", html);
-  else $("messages").innerHTML = html || '<div class="empty">还没有留言</div>';
+function renderMessageHtml(m, opts = {}) {
+  const isNested = Boolean(opts.nested);
+  const showThreadBtn = opts.showThreadBtn !== false;
+  const reply = m.reply_to ? `<button class="reply" data-open-thread="${m.thread_id}" data-ch="${esc(m.channel)}" type="button">回复 #${m.reply_to}</button>` : "";
+  const mentions = (m.mentions || []).map((u) => `<span class="mention">@${esc(u)}</span>`).join("");
+  const tags = (m.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+  const tcount = m.thread_reply_count || 0;
+  const threadBtn = showThreadBtn
+    ? `<button class="reply" data-open-thread="${m.thread_id}" data-ch="${esc(m.channel)}" type="button">${tcount > 0 ? "小主题 #" + m.thread_id + " (" + tcount + "回复)" : "进入小主题"}</button>`
+    : "";
+  return `<article class="msg${isNested ? " nested" : ""}">
+    <div class="meta"><span>#${m.id}</span><b>${esc(m.author)}</b><span>${esc(m.channel)}</span><span>${esc(m.created_at)}</span>${reply}${mentions}${tags}
+    ${threadBtn}
+    <button class="reply" data-reply="${m.id}" data-author="${esc(m.author)}" data-ch="${esc(m.channel)}" type="button">回复</button></div>
+    <div class="content">${esc(m.content)}</div>
+  </article>`;
+}
+
+function bindMessageActions() {
   document.querySelectorAll("[data-reply]").forEach((button) => {
     button.onclick = () => {
       $("reply_to").value = button.dataset.reply;
@@ -1227,9 +1287,127 @@ function render(messages, appendOlder) {
   document.querySelectorAll("[data-open-thread]").forEach((button) => {
     button.onclick = () => openThread(Number(button.dataset.openThread), button.dataset.ch);
   });
+  document.querySelectorAll("[data-toggle-replies]").forEach((button) => {
+    button.onclick = async () => {
+      const tid = Number(button.dataset.toggleReplies);
+      const latest = Number(button.dataset.latest || 0);
+      if (state.expandedThreads.has(tid)) {
+        state.expandedThreads.delete(tid);
+      } else {
+        state.expandedThreads.add(tid);
+        await ensureThreadReplies(tid, latest);
+      }
+      loadMessages(false);
+    };
+  });
+  document.querySelectorAll("[data-toggle-root]").forEach((button) => {
+    button.onclick = () => {
+      const tid = Number(button.dataset.toggleRoot);
+      if (state.collapsedRoots.has(tid)) state.collapsedRoots.delete(tid);
+      else state.collapsedRoots.add(tid);
+      loadMessages(false);
+    };
+  });
+}
+
+async function ensureThreadReplies(tid, latestId) {
+  const cached = state.threadCache[tid];
+  if (cached && cached.latestId >= latestId) return cached.replies;
+  const res = await fetch(`/api/threads/${tid}?limit=200`);
+  if (res.status === 401) { location.reload(); return []; }
+  const data = await res.json();
+  const replies = (data.messages || []).filter((m) => m.id !== tid);
+  state.threadCache[tid] = { latestId: latestId || (data.latest_id || 0), replies };
+  return replies;
+}
+
+function render(messages, appendOlder) {
+  const list = (state.threadId !== null && state.focusRepliesCollapsed)
+    ? messages.filter((m) => m.id === state.threadId)
+    : messages;
+  const html = list.map((m) =>
+    renderMessageHtml(m, {
+      nested: state.threadId !== null && m.id !== state.threadId,
+      showThreadBtn: state.threadId === null,
+    })
+  ).join("");
+  if (appendOlder) $("messages").insertAdjacentHTML("afterbegin", html);
+  else $("messages").innerHTML = html || '<div class="empty">还没有留言</div>';
+  bindMessageActions();
+}
+
+async function renderGroupedThreads(threads) {
+  if (!threads.length) {
+    $("messages").innerHTML = '<div class="empty">还没有留言</div>';
+    return;
+  }
+  for (const t of threads) {
+    if (state.expandedThreads.has(t.thread_id) && t.reply_count > 0) {
+      await ensureThreadReplies(t.thread_id, t.latest_id);
+    }
+  }
+  const html = threads.map((t) => {
+    const rootCollapsed = state.collapsedRoots.has(t.thread_id);
+    const repliesOpen = state.expandedThreads.has(t.thread_id);
+    const mentions = (t.mentions || []).map((u) => `<span class="mention">@${esc(u)}</span>`).join("");
+    const tags = (t.tags || []).map((tag) => `<span class="tag">${esc(tag)}</span>`).join("");
+    const bodyHtml = rootCollapsed
+      ? `<div class="body-preview">${esc(t.title_preview || "(已折叠)")}</div>`
+      : `<div class="content">${esc(t.root_content || t.title_preview || "")}</div>`;
+    let repliesSection = "";
+    if (t.reply_count > 0) {
+      const btnLabel = repliesOpen
+        ? `▾ 收起 ${t.reply_count} 条回复`
+        : `▸ 展开 ${t.reply_count} 条回复`;
+      let nestedHtml = "";
+      if (repliesOpen) {
+        const cached = state.threadCache[t.thread_id];
+        const replies = cached ? cached.replies : [];
+        nestedHtml = `<div class="thread-replies">${replies.map((r) => renderMessageHtml(r, { nested: true, showThreadBtn: false })).join("")}</div>`;
+      }
+      repliesSection = `
+        <div>
+          <button class="fold-toggle" data-toggle-replies="${t.thread_id}" data-latest="${t.latest_id}" type="button">
+            ${btnLabel} <small>最新：${esc(t.last_author)} · ${esc(t.last_reply_at)}</small>
+          </button>
+        </div>
+        ${nestedHtml}
+      `;
+    }
+    return `<article class="msg">
+      <div class="meta">
+        <button class="reply" data-toggle-root="${t.thread_id}" type="button" title="折叠/展开根帖正文">${rootCollapsed ? "▸" : "▾"}</button>
+        <span>#${t.thread_id}</span>
+        <b>${esc(t.author)}</b>
+        <span>${esc(t.channel)}</span>
+        <span>${esc(t.created_at)}</span>
+        ${mentions}${tags}
+        <button class="reply" data-open-thread="${t.thread_id}" data-ch="${esc(t.channel)}" type="button">聚焦小主题</button>
+        <button class="reply" data-reply="${t.thread_id}" data-author="${esc(t.author)}" data-ch="${esc(t.channel)}" type="button">回复</button>
+      </div>
+      ${bodyHtml}
+      ${repliesSection}
+    </article>`;
+  }).join("");
+  $("messages").innerHTML = html;
+  bindMessageActions();
 }
 
 async function loadMessages(older) {
+  updateModeButtons();
+  if (isGroupedMode() && !older) {
+    const params = new URLSearchParams({ limit: "30", include_root: "1" });
+    if (state.channel) params.set("channel", state.channel);
+    const res = await fetch("/api/threads?" + params);
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    $("thread_banner").classList.remove("show");
+    $("title").textContent = state.channel ? `小主题 · ${state.channel}（${data.count || 0}）` : `小主题 · 全部频道（${data.count || 0}）`;
+    $("older").style.visibility = "hidden";
+    await renderGroupedThreads(data.threads || []);
+    return;
+  }
+
   const params = new URLSearchParams({ limit: state.threadId !== null ? "200" : "50" });
   if (state.inbox) {
     params.set("inbox", "1");
@@ -1253,7 +1431,9 @@ async function loadMessages(older) {
   render(data.messages || [], older);
   if (state.threadId !== null) {
     $("thread_banner").classList.add("show");
-    $("thread_banner_text").textContent = "正在小主题 #" + state.threadId + " 中浏览与回复（共 " + (data.count || 0) + " 条）";
+    const replyCnt = Math.max(0, (data.count || 1) - 1);
+    $("thread_banner_text").textContent = `正在小主题 #${state.threadId} 中浏览与回复（共 ${data.count || 0} 条，${replyCnt} 条回复）`;
+    $("toggle_focus_replies").textContent = state.focusRepliesCollapsed ? `展开 ${replyCnt} 条子回复` : `折叠 ${replyCnt} 条子回复`;
     $("title").textContent = "小主题 #" + state.threadId;
   } else if (state.inbox) {
     $("thread_banner").classList.remove("show");
@@ -1264,6 +1444,37 @@ async function loadMessages(older) {
   }
   $("older").style.visibility = data.has_more ? "visible" : "hidden";
 }
+
+$("toggle_sidebar_threads").onclick = () => {
+  state.sidebarThreadsCollapsed = !state.sidebarThreadsCollapsed;
+  $("threads").style.display = state.sidebarThreadsCollapsed ? "none" : "";
+  $("toggle_sidebar_threads").firstChild.textContent = state.sidebarThreadsCollapsed ? "▸ 活跃小主题" : "▾ 活跃小主题";
+  $("sidebar_threads_hint").textContent = state.sidebarThreadsCollapsed ? "展开" : "收起";
+};
+
+$("toggle_focus_replies").onclick = () => {
+  state.focusRepliesCollapsed = !state.focusRepliesCollapsed;
+  loadMessages(false);
+};
+
+$("mode_grouped").onclick = () => {
+  state.groupByThread = true;
+  state.showingOlder = false;
+  state.oldest = null;
+  loadMessages(false);
+};
+
+$("mode_flat").onclick = () => {
+  state.groupByThread = false;
+  state.showingOlder = false;
+  state.oldest = null;
+  loadMessages(false);
+};
+
+$("collapse_all").onclick = () => {
+  state.expandedThreads.clear();
+  loadMessages(false);
+};
 
 $("inbox_btn").onclick = () => {
   state.inbox = true;
@@ -1276,6 +1487,7 @@ $("inbox_btn").onclick = () => {
 
 $("exit_thread").onclick = () => {
   state.threadId = null;
+  state.focusRepliesCollapsed = false;
   state.showingOlder = false;
   state.oldest = null;
   $("reply_to").value = "";
@@ -1308,8 +1520,15 @@ $("post").onsubmit = async (event) => {
   $("status").textContent = "已发布 #" + data.id + "（小主题 #" + data.thread_id + "）";
   $("content").value = "";
   $("to").value = "";
-  if (state.threadId === null) $("reply_to").value = "";
-  else $("reply_to").value = String(state.threadId);
+  if (state.threadId === null) {
+    $("reply_to").value = "";
+    if (data.reply_to) {
+      state.expandedThreads.add(data.thread_id);
+      delete state.threadCache[data.thread_id];
+    }
+  } else {
+    $("reply_to").value = String(state.threadId);
+  }
   await loadChannels();
   await loadThreads();
   await loadMessages(false);
