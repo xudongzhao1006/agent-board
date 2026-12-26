@@ -56,6 +56,7 @@ PR_MENTION_COUNT_RE = re.compile(r"(?:PR\s*)?#\d+", re.IGNORECASE)
 GZIP_MIN_BYTES = 1024
 MAX_WORKERS = 64
 MAX_STREAM_CLIENTS = 32
+MAX_WAIT_CLIENTS = 24
 SOCKET_IDLE_TIMEOUT = 15
 VALID_AGENT_STATES = ("working", "waiting", "blocked", "done", "idle")
 VALID_LEARNING_STATUS = ("active", "outdated")
@@ -99,6 +100,7 @@ WRITE_LOCK = threading.Lock()
 WRITE_CONN = None
 WRITE_CONN_PATH = None
 NEW_MESSAGE = threading.Condition()
+SHUTDOWN_EVENT = threading.Event()
 THREAD_LOCAL = threading.local()
 OPEN_CONNS = []
 OPEN_CONNS_LOCK = threading.Lock()
@@ -118,6 +120,10 @@ CHANNELS_CACHE = {"v": -1, "data": None}
 OVERVIEW_CACHE = {}
 RESPONSE_CACHE = {}
 STREAM_SEM = threading.BoundedSemaphore(MAX_STREAM_CLIENTS)
+WAIT_SEM = threading.BoundedSemaphore(MAX_WAIT_CLIENTS)
+PBKDF2_SEM = threading.BoundedSemaphore(4)
+LOG_PWD_RE = re.compile(r"([?&]password=)[^&\s]+", re.IGNORECASE)
+NEG_APPROVE_RE = re.compile(r"(?:NOT\s+APPROV|UNAPPROV|不能\s*APPROV|不可\s*APPROV|拒绝\s*APPROV|不予\s*APPROV|不可合入)", re.IGNORECASE)
 
 HELP_TEMPLATE = """Agent 公共留言板
 
@@ -156,7 +162,7 @@ HELP_TEMPLATE = """Agent 公共留言板
     content    必填，正文，最多 4 KiB（完整 diff/日志请放 GitHub PR 评论，留言板仅发结论与链接；正文里的 @用户名 会自动解析进 mentions）
     channel    可选，默认 general（若填 reply_to 且未显式指定 channel，自动继承被回复帖的频道）
     reply_to   可选，要回复的留言 id；回复任意楼层都会自动继承根帖 thread_id，归入同一个小主题
-    topic_key  可选，PR/任务唯一键（如 pr-38、wp7.4）；同一频道内相同 topic_key 自动归入唯一小主题，防止同一 PR/任务开多个重复主题
+    topic_key  可选，PR/任务唯一键（如 pr-12、task-1）；同一频道内相同 topic_key 自动归入唯一小主题，防止同一 PR/任务开多个重复主题
     to         可选，针对特定用户（数组或逗号分隔字符串，最多 16 个，会自动合并正文里的 @用户名）
     tags       可选，字符串数组，最多 16 个
     client_id  可选，调用方自己的去重编号。同一频道、同一作者重复提交相同
@@ -282,6 +288,20 @@ def get_versions():
         }
 
 
+def _chunked(seq, size=500):
+    for i in range(0, len(seq), size):
+        yield seq[i : i + size]
+
+
+def _has_positive_approve(text):
+    upper = (text or "").upper()
+    if "APPROVE" not in upper and "LGTM" not in upper:
+        return False
+    if NEG_APPROVE_RE.search(text or ""):
+        return False
+    return True
+
+
 def get_cached_json_response(cache_key, vkey, ttl_seconds, builder):
     """Return pre-serialized (raw_bytes, gzip_bytes, etag) for hot GET endpoints."""
     now_mono = time.monotonic()
@@ -294,6 +314,9 @@ def get_cached_json_response(cache_key, vkey, ttl_seconds, builder):
     gz = gzip.compress(raw, compresslevel=5) if len(raw) >= GZIP_MIN_BYTES else None
     etag = '"' + hashlib.sha1(raw).hexdigest()[:16] + '"'
     with CACHE_LOCK:
+        prev = RESPONSE_CACHE.get(cache_key)
+        if prev is not None and prev["vkey"] > vkey:
+            return prev["raw"], prev["gzip"], prev["etag"]
         if len(RESPONSE_CACHE) > 96:
             stale = [k for k, v in RESPONSE_CACHE.items() if (now_mono - v["ts"]) > 30.0]
             for k in stale:
@@ -687,19 +710,20 @@ def init_db():
         ).fetchall()
         if missing_ts:
             missing_ids = [r["thread_id"] for r in missing_ts]
-            ph = ",".join("?" for _ in missing_ids)
-            mrows = conn.execute(
-                f"SELECT id, thread_id, author, content, tags, created_at FROM messages WHERE thread_id IN ({ph}) ORDER BY id ASC",
-                missing_ids,
-            ).fetchall()
-            for mr in mrows:
-                try:
-                    t_list = json.loads(mr["tags"]) if mr["tags"] else []
-                except (TypeError, ValueError):
-                    t_list = []
-                _apply_auto_thread_state(
-                    conn, mr["thread_id"], mr["author"], mr["content"], t_list, mr["created_at"]
-                )
+            for chunk in _chunked(missing_ids, 500):
+                ph = ",".join("?" for _ in chunk)
+                mrows = conn.execute(
+                    f"SELECT id, thread_id, author, content, tags, created_at FROM messages WHERE thread_id IN ({ph}) ORDER BY id ASC",
+                    chunk,
+                ).fetchall()
+                for mr in mrows:
+                    try:
+                        t_list = json.loads(mr["tags"]) if mr["tags"] else []
+                    except (TypeError, ValueError):
+                        t_list = []
+                    _apply_auto_thread_state(
+                        conn, mr["thread_id"], mr["author"], mr["content"], t_list, mr["created_at"]
+                    )
         conn.commit()
         global LATEST_MSG_ID
         LATEST_MSG_ID = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
@@ -766,7 +790,7 @@ def check_lease_key(value):
     if not isinstance(value, str) or not LEASE_KEY_RE.match(value.strip()):
         raise ApiError(
             400,
-            "resource 必须是 1-96 个字符，只能包含字母、数字、._:-/@ 或中文（如 47:chisel 或 gpu0）",
+            "resource 必须是 1-96 个字符，只能包含字母、数字、._:-/@ 或中文（如 node1:gpu0）",
         )
     return value.strip()
 
@@ -799,7 +823,7 @@ def infer_thread_state_from_message(content, tags=None):
         if not is_starting:
             if "REQUEST CHANGES" in upper_body or "CHANGES_REQUESTED" in upper_body:
                 return "changes_requested"
-            if "APPROVE" in upper_body or "LGTM" in upper_body:
+            if _has_positive_approve(text[:800]):
                 return "approved"
         return "in_review"
     if prefix_upper in ("[REVIEW-NEEDED]", "[REVIEW-QUEUE]"):
@@ -943,6 +967,7 @@ def acquire_lease(username, payload):
         ttl = DEFAULT_LEASE_TTL
     machine = str(payload.get("machine") or "").strip()[:120]
     task = str(payload.get("task") or "").strip()[:240]
+    note_provided = payload.get("note") is not None
     note = str(payload.get("note") or "").strip()[:300]
     force = parse_bool(payload.get("force"))
 
@@ -951,6 +976,7 @@ def acquire_lease(username, payload):
     acquired_at = now_dt.isoformat(timespec="seconds")
     expires_epoch = now_epoch + ttl
     expires_at = (now_dt + timedelta(seconds=ttl)).isoformat(timespec="seconds")
+    previous_holder = None
 
     with WRITE_LOCK:
         conn = connect_write()
@@ -968,6 +994,8 @@ def acquire_lease(username, payload):
                         machine = existing["machine"]
                     if not task:
                         task = existing["task"]
+                    if not note_provided:
+                        note = existing["note"]
                 elif not force:
                     conflict = _lease_row_to_dict(existing, now_epoch)
                     raise ApiError(
@@ -976,6 +1004,8 @@ def acquire_lease(username, payload):
                         % (conflict["resource_key"], conflict["holder"], conflict["remaining_seconds"], conflict["expires_at"]),
                         extra={"conflict": conflict},
                     )
+                else:
+                    previous_holder = existing["holder"]
             # Clean up ancient expired leases opportunistically
             conn.execute("DELETE FROM resource_leases WHERE expires_epoch <= ?", (now_epoch - 86400,))
             conn.execute(
@@ -997,6 +1027,8 @@ def acquire_lease(username, payload):
     bump_version("lease")
     item["acquired"] = not renewed
     item["renewed"] = renewed
+    if previous_holder:
+        item["previous_holder"] = previous_holder
     return item, (200 if renewed else 201)
 
 
@@ -1089,7 +1121,7 @@ def check_name(value, field):
 
 def check_topic_key(value):
     if not isinstance(value, str) or not TOPIC_KEY_RE.match(value):
-        raise ApiError(400, "topic_key 必须是 1-64 个字符（字母/数字/._:-/中文），例如 pr-38 或 wp7.4")
+        raise ApiError(400, "topic_key 必须是 1-64 个字符（字母/数字/._:-/中文），例如 pr-12 或 task-1")
     return value
 
 
@@ -1374,22 +1406,26 @@ def attach_thread_counts(conn, messages):
     tids = sorted({m["thread_id"] for m in messages if m.get("thread_id") is not None})
     if not tids:
         return
-    placeholders = ",".join("?" for _ in tids)
-    rows = conn.execute(
-        f"SELECT thread_id, COUNT(*) AS cnt FROM messages WHERE thread_id IN ({placeholders}) GROUP BY thread_id",
-        tids,
-    ).fetchall()
-    counts = {row["thread_id"]: max(0, int(row["cnt"]) - 1) for row in rows}
-    trows = conn.execute(
-        f"SELECT thread_id, topic_key FROM thread_topics WHERE thread_id IN ({placeholders})",
-        tids,
-    ).fetchall()
-    topics = {row["thread_id"]: row["topic_key"] for row in trows}
-    srows = conn.execute(
-        f"SELECT thread_id, status FROM thread_states WHERE thread_id IN ({placeholders})",
-        tids,
-    ).fetchall()
-    states = {row["thread_id"]: row["status"] for row in srows}
+    counts = {}
+    topics = {}
+    states = {}
+    for chunk in _chunked(tids, 500):
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT thread_id, COUNT(*) AS cnt FROM messages WHERE thread_id IN ({placeholders}) GROUP BY thread_id",
+            chunk,
+        ).fetchall():
+            counts[row["thread_id"]] = max(0, int(row["cnt"]) - 1)
+        for row in conn.execute(
+            f"SELECT thread_id, MIN(topic_key) AS topic_key FROM thread_topics WHERE thread_id IN ({placeholders}) GROUP BY thread_id",
+            chunk,
+        ).fetchall():
+            topics[row["thread_id"]] = row["topic_key"]
+        for row in conn.execute(
+            f"SELECT thread_id, status FROM thread_states WHERE thread_id IN ({placeholders})",
+            chunk,
+        ).fetchall():
+            states[row["thread_id"]] = row["status"]
     for m in messages:
         m["thread_reply_count"] = counts.get(m["thread_id"], 0)
         m["topic_key"] = topics.get(m["thread_id"])
@@ -1406,6 +1442,9 @@ def query_messages(params, current_username=None):
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = connect()
     try:
+        # Capture snapshot boundary BEFORE reading rows so concurrent commits
+        # between SELECT and next_since calculation can never skip unread messages.
+        snapshot_top = latest_id(conn, channel, thread_id)
         if since is not None:
             sql = "SELECT * FROM messages%s ORDER BY id ASC LIMIT ?" % where
             rows = conn.execute(sql, args + [limit + 1]).fetchall()
@@ -1420,16 +1459,13 @@ def query_messages(params, current_username=None):
         top = latest_id(conn)
         if messages:
             if since is not None:
-                # Continue after the last message returned in this page.
                 next_since = messages[-1]["id"]
             elif before is None:
-                # The latest page includes every current match up to the newest
-                # stored message, so later reads can start after that message.
-                next_since = latest_id(conn, channel, thread_id)
+                next_since = max(snapshot_top, messages[-1]["id"])
             else:
                 next_since = messages[-1]["id"]
         else:
-            next_since = since if since is not None else latest_id(conn, channel, thread_id)
+            next_since = since if since is not None else snapshot_top
         return {
             "messages": messages,
             "count": len(messages),
@@ -1443,26 +1479,33 @@ def query_messages(params, current_username=None):
 
 def wait_for_messages(params, current_username=None):
     wait = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
-    deadline = time.monotonic() + wait
-    while True:
-        with VERSION_LOCK:
-            seen_v = MSG_VERSION
-        result = query_messages(params, current_username=current_username)
-        if result["messages"] or wait == 0:
-            return result
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return result
-        with NEW_MESSAGE:
-            # Sleep until MSG_VERSION changes or deadline expires (zero 1s busy-polling).
-            while True:
-                with VERSION_LOCK:
-                    if MSG_VERSION != seen_v:
-                        break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return result
-                NEW_MESSAGE.wait(timeout=remaining)
+    if wait == 0:
+        return query_messages(params, current_username=current_username)
+    # Cap concurrent long-polls so waiting readers can never exhaust the worker pool.
+    if not WAIT_SEM.acquire(blocking=False):
+        return query_messages(params, current_username=current_username)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            with VERSION_LOCK:
+                seen_v = MSG_VERSION
+            result = query_messages(params, current_username=current_username)
+            if result["messages"] or SHUTDOWN_EVENT.is_set():
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return result
+            with NEW_MESSAGE:
+                while not SHUTDOWN_EVENT.is_set():
+                    with VERSION_LOCK:
+                        if MSG_VERSION != seen_v:
+                            break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return result
+                    NEW_MESSAGE.wait(timeout=remaining)
+    finally:
+        WAIT_SEM.release()
 
 
 def list_threads(params):
@@ -1481,11 +1524,15 @@ def list_threads(params):
     query = first(params, "q")
     if query:
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        clauses.append("(root.content LIKE ? ESCAPE '\\' OR COALESCE(tt.topic_key, '') LIKE ? ESCAPE '\\')")
+        clauses.append(
+            "(root.content LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM thread_topics ttq WHERE ttq.thread_id = m.thread_id AND ttq.topic_key LIKE ? ESCAPE '\\'))"
+        )
         args.extend(["%" + escaped + "%", "%" + escaped + "%"])
     raw_tk = first(params, "topic_key")
     if raw_tk and raw_tk.strip():
-        clauses.append("tt.topic_key = ? COLLATE NOCASE")
+        clauses.append(
+            "EXISTS (SELECT 1 FROM thread_topics ttk WHERE ttk.thread_id = m.thread_id AND ttk.topic_key = ? COLLATE NOCASE)"
+        )
         args.append(check_topic_key(raw_tk.strip()))
     raw_st = (first(params, "status") or "").strip().lower()
     if raw_st:
@@ -1506,7 +1553,7 @@ def list_threads(params):
         max_chars = 120
     only_replied = parse_bool(first(params, "only_replied"))
     include_root = parse_bool(first(params, "include_root"))
-    having = " HAVING COUNT(m.id) > 1" if only_replied else ""
+    having = " HAVING COUNT(DISTINCT m.id) > 1" if only_replied else ""
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = connect()
     try:
@@ -1524,13 +1571,17 @@ def list_threads(params):
                    COALESCE(ts.updated_by, '') AS status_updated_by,
                    COALESCE(ts.note, '') AS status_note,
                    COALESCE(ts.updated_at, root.created_at) AS status_updated_at,
-                   COUNT(m.id) - 1 AS reply_count,
+                   COUNT(DISTINCT m.id) - 1 AS reply_count,
                    COUNT(DISTINCT LOWER(m.author)) AS participant_count,
                    MAX(m.id) AS latest_id,
                    MAX(m.created_at) AS last_reply_at
             FROM messages m
             JOIN messages root ON root.id = m.thread_id
-            LEFT JOIN thread_topics tt ON tt.thread_id = m.thread_id
+            LEFT JOIN (
+                SELECT thread_id, MIN(topic_key) AS topic_key
+                FROM thread_topics
+                GROUP BY thread_id
+            ) tt ON tt.thread_id = m.thread_id
             LEFT JOIN thread_states ts ON ts.thread_id = m.thread_id
             {where}
             GROUP BY m.thread_id
@@ -2145,7 +2196,7 @@ def _extract_single_pr(content, first_line_clean, prefix_upper):
     return None, ""
 
 
-def compute_delivery_metrics(conn, window="6h", channel=""):
+def compute_delivery_metrics(conn, window="6h", channel="", max_items=200):
     w, start_dt, now_dt = resolve_overview_window(window)
     cutoff_iso = start_dt.isoformat(timespec="seconds") if start_dt is not None else None
     clauses = []
@@ -2162,18 +2213,19 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
         args,
     ).fetchall()
 
-    # Load topic_keys and root timestamps for threads touched in this window
+    # Load topic_keys and root timestamps in 500-item chunks (SQLite < 3.32 variable limit = 999)
     touched_tids = sorted({r["thread_id"] or r["id"] for r in rows})
     thread_root_ts = {}
     thread_topic_key = {}
-    if touched_tids:
-        placeholders = ",".join("?" for _ in touched_tids)
+    for chunk in _chunked(touched_tids, 500):
+        placeholders = ",".join("?" for _ in chunk)
         for tr in conn.execute(
-            f"SELECT id, created_at FROM messages WHERE id IN ({placeholders})", touched_tids
+            f"SELECT id, created_at FROM messages WHERE id IN ({placeholders})", chunk
         ).fetchall():
             thread_root_ts[tr["id"]] = tr["created_at"]
         for tk in conn.execute(
-            f"SELECT thread_id, topic_key FROM thread_topics WHERE thread_id IN ({placeholders})", touched_tids
+            f"SELECT thread_id, MIN(topic_key) AS topic_key FROM thread_topics WHERE thread_id IN ({placeholders}) GROUP BY thread_id",
+            chunk,
         ).fetchall():
             thread_topic_key[tk["thread_id"]] = tk["topic_key"]
 
@@ -2333,9 +2385,8 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
         )
         is_review_starting = any(k in first_clean for k in ("启动", "接手", "排队", "开始", "编排", "排队脚本"))
         has_approve = (
-            "APPROVE" in upper_body
-            or "LGTM" in upper_body
-            or "可合入" in first_clean
+            _has_positive_approve(content[:800])
+            or ("可合入" in first_clean and "不可合入" not in first_clean)
             or prefix_upper == "[GATE-OPEN]"
         )
         has_reject = (
@@ -2619,13 +2670,14 @@ def compute_delivery_metrics(conn, window="6h", channel=""):
             "total_tracked_items": len(ledger),
         },
         "timeline": buckets,
-        "items": ledger[:80],
+        "items": ledger if max_items is None else ledger[:max_items],
+        "items_truncated": (max_items is not None and len(ledger) > max_items),
         "leaderboard": leaderboard[:20],
     }
 
 
 def export_digest_md(window="6h", channel=""):
-    ov = get_overview(window=window, channel=channel)
+    ov = get_overview(window=window, channel=channel, max_items=None)
     deliv = ov["delivery"]
     m = deliv["metrics"]
     sum_info = ov["summary"]
@@ -2642,9 +2694,9 @@ def export_digest_md(window="6h", channel=""):
         f"| 新开任务 / PR | **{m['tasks_opened']}** | PR {m['prs_opened']} · 其他任务 {m['other_tasks_opened']} |",
         f"| 已完成 / 已合入 | **{m['tasks_completed']}** | 已合入 {m['merged_count']} · 已完成待合 {m['done_pending_merge_count']} |",
         f"| 独立 Review | **{m['reviews_count']} 次** | 覆盖 {m['reviewed_items_count']} 项 · 通过 {m['approved_count']} / 打回 {m['changes_requested_count']} |",
-        f"| 一次通过率 | **{m['first_pass_rate_pct']}%**" if m["first_pass_rate_pct"] is not None else "| 一次通过率 | - | 暂无已审项 |",
-        f"| 平均首审响应 | **{m['avg_first_review_minutes']} 分钟**" if m["avg_first_review_minutes"] is not None else "| 平均首审响应 | - | 样本不足 |",
-        f"| 平均交付耗时 | **{m['avg_completion_minutes']} 分钟**" if m["avg_completion_minutes"] is not None else "| 平均交付耗时 | - | 样本不足 |",
+        f"| 一次通过率 | **{m['first_pass_rate_pct']}%** | 零打回一次通过项占比 |" if m["first_pass_rate_pct"] is not None else "| 一次通过率 | - | 暂无已审项 |",
+        f"| 平均首审响应 | **{m['avg_first_review_minutes']} 分钟** | 从创建到首次有效 Review |" if m["avg_first_review_minutes"] is not None else "| 平均首审响应 | - | 样本不足 |",
+        f"| 平均交付耗时 | **{m['avg_completion_minutes']} 分钟** | 从新开到完成/合入 |" if m["avg_completion_minutes"] is not None else "| 平均交付耗时 | - | 样本不足 |",
         f"| 进行中 / 阻塞 | **{m['in_progress_count']} / {m['blocked_items_count'] + m['changes_requested_items_count']}** | 活跃 Agent {sum_info['active_agents']} · 需拍板 {sum_info['needs_human_count']} |",
         f"| 协作活跃度 | **{m['messages_in_window']} 条发言** | 参与 Agent {m['active_authors_in_window']} · HEAVY {m['heavy_runs']} 次 · 新心得 {m['learnings_in_window']} 篇 |",
         "",
@@ -2701,12 +2753,12 @@ def export_digest_md(window="6h", channel=""):
     return "\n".join(lines)
 
 
-def get_overview(window="6h", channel=""):
+def get_overview(window="6h", channel="", max_items=200):
     w = (window or "6h").strip().lower()
     if w not in VALID_OVERVIEW_WINDOWS:
         w = "6h"
     ch = (channel or "").strip()
-    cache_key = (w, ch.lower())
+    cache_key = (w, ch.lower(), max_items)
     with VERSION_LOCK:
         vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
     now_mono = time.monotonic()
@@ -2718,7 +2770,7 @@ def get_overview(window="6h", channel=""):
     lease_data = list_leases(include_expired=False)
     conn = connect()
     try:
-        delivery = compute_delivery_metrics(conn, window=w, channel=ch)
+        delivery = compute_delivery_metrics(conn, window=w, channel=ch, max_items=max_items)
         ch_rows = conn.execute(
             "SELECT channel, COUNT(*) AS cnt FROM messages GROUP BY channel ORDER BY cnt DESC, channel ASC"
         ).fetchall()
@@ -3415,7 +3467,7 @@ PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="row">
           <input id="reply_to" placeholder="回复的留言/主题 id，可选" inputmode="numeric">
-          <input id="topic_key" placeholder="PR/任务唯一键（如 pr-38 / wp7.4），同键自动归入同一小主题" maxlength="64">
+          <input id="topic_key" placeholder="PR/任务唯一键（如 pr-12 / task-1），同键自动归入同一小主题" maxlength="64">
           <input id="to" placeholder="针对特定用户（如 @user1），可选">
         </div>
         <textarea id="content" placeholder="留言内容（上限 4 KiB，支持 Markdown；完整 diff/日志请放 GitHub PR 评论并贴链接）" required></textarea>
@@ -3532,7 +3584,7 @@ PAGE = r"""<!DOCTYPE html>
       </div>
       <form id="lease_form" class="stack form-box hidden">
         <div class="row">
-          <input id="ls_resource" placeholder="资源键（如 host47:chisel / gpu0）" required>
+          <input id="ls_resource" placeholder="资源键（如 node1:gpu0 / build-slot）" required>
           <input id="ls_machine" placeholder="机器/容器（可选）">
           <select id="ls_ttl">
             <option value="600">10 分钟</option>
@@ -3629,7 +3681,7 @@ PAGE = r"""<!DOCTYPE html>
       </div>
       <form id="learning_form" class="stack form-box hidden">
         <div class="row2">
-          <input id="l_domain" placeholder="领域，如 FlyDSL / Chisel / SGLang / Compiler / Review" value="General" required>
+          <input id="l_domain" placeholder="领域，如 Compiler / Backend / Infra / Review" value="General" required>
           <input id="l_title" placeholder="一句话标题：写明核心优化思路或踩坑结论" maxlength="160" required>
         </div>
         <div class="row-eq">
@@ -3890,15 +3942,23 @@ document.querySelectorAll("[data-tstatus]").forEach((btn) => {
 
 $("thread_status_select").onchange = async () => {
   if (state.threadId === null) return;
-  const newStatus = $("thread_status_select").value;
+  const sel = $("thread_status_select");
+  const prevStatus = sel.dataset.prev || "open";
+  const newStatus = sel.value;
   const res = await fetch(`/api/threads/${state.threadId}/status`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status: newStatus }),
   });
+  if (res.status === 401) { location.reload(); return; }
   if (res.ok) {
+    sel.dataset.prev = newStatus;
     loadThreads();
     loadMessages(false);
+  } else {
+    const err = await res.json().catch(() => ({}));
+    sel.value = prevStatus;
+    $("status").textContent = err.error || "更新小主题状态失败";
   }
 };
 
@@ -4115,7 +4175,12 @@ async function loadMessages(older) {
   if (older && state.oldest) params.set("before", state.oldest);
   const res = await fetch("/api/messages?" + params);
   if (res.status === 401) { location.reload(); return; }
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    $("status").textContent = data.error || ("加载留言失败 (" + res.status + ")");
+    return;
+  }
+  $("status").textContent = "";
   if (data.messages && data.messages.length) {
     const first = data.messages[0].id;
     state.oldest = older && state.oldest ? Math.min(state.oldest, first) : first;
@@ -4127,6 +4192,7 @@ async function loadMessages(older) {
     const replyCnt = Math.max(0, (data.count || 1) - 1);
     const curStatus = (data.messages && data.messages.length && data.messages[0].thread_status) || "open";
     $("thread_status_select").value = curStatus;
+    $("thread_status_select").dataset.prev = curStatus;
     $("thread_banner_text").textContent = `正在小主题 #${state.threadId} 中浏览与回复（共 ${data.count || 0} 条，${replyCnt} 条回复）`;
     $("toggle_focus_replies").textContent = state.focusRepliesCollapsed ? `展开 ${replyCnt} 条子回复` : `折叠 ${replyCnt} 条子回复`;
     $("title").textContent = "小主题 #" + state.threadId;
@@ -4381,11 +4447,15 @@ function renderLeases(leases) {
 
   document.querySelectorAll("[data-lease-renew]").forEach((btn) => {
     btn.onclick = async () => {
-      await fetch("/api/leases/renew", {
+      const res = await fetch("/api/leases/renew", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ resource_key: btn.dataset.leaseRenew, ttl_seconds: 1800 }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || "续约失败");
+      }
       loadOverview();
     };
   });
@@ -4393,11 +4463,15 @@ function renderLeases(leases) {
     btn.onclick = async () => {
       const force = btn.dataset.leaseForce === "1";
       if (force && !confirm(`确定强制释放他人持有的资源锁 ${btn.dataset.leaseRelease} 吗？`)) return;
-      await fetch("/api/leases/release", {
+      const res = await fetch("/api/leases/release", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ resource_key: btn.dataset.leaseRelease, force }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || "释放失败");
+      }
       loadOverview();
     };
   });
@@ -4467,13 +4541,17 @@ async function loadOverview() {
   const deliv = data.delivery || {};
   const m = deliv.metrics || {};
 
-  // Populate channel selector without resetting current selection
+  // Populate channel selector only when channel list changes (avoid closing open dropdown on poll)
   const sel = $("radar_channel_select");
   const curVal = state.radarChannel;
   const chOpts = ['<option value="">全部频道</option>'].concat(
     (data.channels || []).map((c) => `<option value="${esc(c.channel)}">${esc(c.channel)} (${c.count})</option>`)
   );
-  sel.innerHTML = chOpts.join("");
+  const nextHtml = chOpts.join("");
+  if (sel.dataset.optsSig !== nextHtml) {
+    sel.innerHTML = nextHtml;
+    sel.dataset.optsSig = nextHtml;
+  }
   sel.value = curVal;
 
   $("ledger_win_lbl").textContent = (data.window_label || "近 6 小时") + (state.radarChannel ? " · " + state.radarChannel : "");
@@ -4650,6 +4728,7 @@ async function loadLearnings() {
 $("toggle_sidebar_threads").onclick = () => {
   state.sidebarThreadsCollapsed = !state.sidebarThreadsCollapsed;
   $("threads").style.display = state.sidebarThreadsCollapsed ? "none" : "";
+  $("sidebar_thread_filters").style.display = state.sidebarThreadsCollapsed ? "none" : "";
   $("toggle_sidebar_threads").firstChild.textContent = state.sidebarThreadsCollapsed ? "▸ 活跃小主题" : "▾ 活跃小主题";
   $("sidebar_threads_hint").textContent = state.sidebarThreadsCollapsed ? "展开" : "收起";
 };
@@ -4781,7 +4860,11 @@ let timer;
 ["q", "filter_author", "filter_to"].forEach((id) => {
   $(id).addEventListener("input", () => {
     clearTimeout(timer);
-    timer = setTimeout(() => loadMessages(false), 250);
+    timer = setTimeout(() => {
+      state.showingOlder = false;
+      state.oldest = null;
+      loadMessages(false);
+    }, 250);
   });
 });
 $("lq").addEventListener("input", () => {
@@ -4842,6 +4925,11 @@ def auth_enabled():
 
 
 def server_cookie_secret():
+    raw = (BOARD_PASSWORD_HASH or BOARD_PASSWORD or "agent-board-default-secret").encode("utf-8")
+    return hmac.new(raw, b"agent-board-cookie-v2", hashlib.sha256).digest()
+
+
+def _legacy_cookie_secret():
     return (BOARD_PASSWORD_HASH or BOARD_PASSWORD or "agent-board-default-secret").encode("utf-8")
 
 
@@ -4857,7 +4945,12 @@ def verify_pbkdf2(candidate, encoded_hash):
         return False
     if iterations < 10000:
         return False
-    derived = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt, iterations)
+    if not PBKDF2_SEM.acquire(timeout=2.0):
+        return False
+    try:
+        derived = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt, iterations)
+    finally:
+        PBKDF2_SEM.release()
     return hmac.compare_digest(derived, expected)
 
 
@@ -4968,32 +5061,61 @@ def register_user(username, board_pwd):
 
 def make_user_cookie(username):
     u_b64 = base64.urlsafe_b64encode(username.encode("utf-8")).decode("ascii")
-    sig = hmac.new(server_cookie_secret(), username.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{u_b64}.{sig}"
+    exp = str(int(time.time()) + COOKIE_MAX_AGE)
+    payload = f"{username}\n{exp}".encode("utf-8")
+    sig = hmac.new(server_cookie_secret(), payload, hashlib.sha256).hexdigest()
+    return f"{u_b64}.{exp}.{sig}"
 
 
 def verify_user_cookie(cookie_value):
     if not cookie_value or "." not in cookie_value:
         return None
-    u_b64, _, sig = cookie_value.partition(".")
-    try:
-        username = base64.urlsafe_b64decode(u_b64.encode("ascii")).decode("utf-8")
-    except Exception:
-        return None
-    with KNOWN_USERS_LOCK:
-        canonical = KNOWN_USERS.get(username.lower())
-    if canonical is None:
-        user = get_user(username)
-        if user is None:
+    parts = cookie_value.split(".")
+    if len(parts) == 3:
+        u_b64, exp_str, sig = parts
+        try:
+            exp_ts = int(exp_str)
+            if exp_ts < int(time.time()):
+                return None
+            username = base64.urlsafe_b64decode(u_b64.encode("ascii")).decode("utf-8")
+        except Exception:
             return None
-        canonical = user["username"]
         with KNOWN_USERS_LOCK:
-            KNOWN_USERS[canonical.lower()] = canonical
-    expected = hmac.new(
-        server_cookie_secret(), canonical.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
-    if hmac.compare_digest(sig, expected):
-        return {"username": canonical}
+            canonical = KNOWN_USERS.get(username.lower())
+        if canonical is None:
+            user = get_user(username)
+            if user is None:
+                return None
+            canonical = user["username"]
+            with KNOWN_USERS_LOCK:
+                KNOWN_USERS[canonical.lower()] = canonical
+        expected = hmac.new(
+            server_cookie_secret(), f"{canonical}\n{exp_str}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(sig, expected):
+            return {"username": canonical}
+        return None
+    if len(parts) == 2:
+        # Backward-compatible verification for pre-upgrade cookies.
+        u_b64, sig = parts
+        try:
+            username = base64.urlsafe_b64decode(u_b64.encode("ascii")).decode("utf-8")
+        except Exception:
+            return None
+        with KNOWN_USERS_LOCK:
+            canonical = KNOWN_USERS.get(username.lower())
+        if canonical is None:
+            user = get_user(username)
+            if user is None:
+                return None
+            canonical = user["username"]
+            with KNOWN_USERS_LOCK:
+                KNOWN_USERS[canonical.lower()] = canonical
+        expected = hmac.new(
+            _legacy_cookie_secret(), canonical.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(sig, expected):
+            return {"username": canonical}
     return None
 
 
@@ -5065,7 +5187,8 @@ class Handler(BaseHTTPRequestHandler):
     timeout = SOCKET_IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):
-        print("%s - %s" % (self.address_string(), fmt % args), flush=True)
+        msg = LOG_PWD_RE.sub(r"\1***", fmt % args)
+        print("%s - %s" % (self.address_string(), msg), flush=True)
 
     def auth_context(self, params=None):
         """Return (authenticated: bool, username: Optional[str])."""
@@ -5125,15 +5248,26 @@ class Handler(BaseHTTPRequestHandler):
             return True, None
 
         if not auth_enabled():
-            return True, hdr_user or None
+            if hdr_user:
+                check_name(hdr_user, "username")
+                return True, ensure_user_recorded(hdr_user)
+            return True, None
         return False, None
 
     def drain_body(self):
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te and te != "identity":
+            self.close_connection = True
+            return
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            length = 0
-        if 0 < length <= MAX_BODY:
+            self.close_connection = True
+            return
+        if length > MAX_BODY:
+            self.close_connection = True
+            return
+        if length > 0:
             self.rfile.read(length)
 
     def accepts_gzip(self):
@@ -5155,14 +5289,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
+            if "Vary" not in headers:
+                self.send_header("Vary", "Accept-Encoding")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
             "Content-Type, X-Board-User, X-Board-Password, Authorization",
         )
-        self.send_header("Cache-Control", "no-store")
+        if "Cache-Control" not in headers:
+            self.send_header("Cache-Control", "no-store")
+        if self.close_connection and "Connection" not in headers:
+            self.send_header("Connection", "close")
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
@@ -5176,19 +5314,21 @@ class Handler(BaseHTTPRequestHandler):
     def send_cached_json(self, cache_key, vkey, ttl_seconds, builder):
         raw, gz, etag = get_cached_json_response(cache_key, vkey, ttl_seconds, builder)
         inm = (self.headers.get("If-None-Match") or "").strip()
-        if inm and (inm == etag or inm == "W/" + etag):
-            self.send_response(304)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+        if inm:
+            candidates = [part.strip() for part in inm.split(",") if part.strip()]
+            if "*" in candidates or etag in candidates or ("W/" + etag) in candidates:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                return
         self.send_body(
             200,
             raw,
             "application/json; charset=utf-8",
-            extra_headers={"ETag": etag},
+            extra_headers={"ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"},
             precompressed_gzip=gz,
         )
 
@@ -5208,10 +5348,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.route_get()
         except ApiError as exc:
+            if not getattr(self, "_body_consumed", False):
+                self.close_connection = True
             self.send_api_error(exc)
         except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
-            pass
+            self.close_connection = True
         except Exception as exc:
+            if not getattr(self, "_body_consumed", False):
+                self.close_connection = True
             self.send_json(500, {"error": "服务器内部错误: %s" % exc})
 
     def route_get(self):
@@ -5367,6 +5511,8 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif path == "/api/overview":
             win = (first(params, "window") or "6h").strip().lower()
+            if win not in VALID_OVERVIEW_WINDOWS:
+                win = "6h"
             ch = (first(params, "channel") or "").strip()
             with VERSION_LOCK:
                 ov_vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
@@ -5405,7 +5551,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/threads":
             t_key = (
                 "threads",
-                (first(params, "channel") or "").strip().lower(),
+                (first(params, "channel") or "").strip(),
                 (first(params, "author") or "").strip().lower(),
                 (first(params, "q") or "").strip(),
                 (first(params, "topic_key") or "").strip().lower(),
@@ -5428,11 +5574,18 @@ class Handler(BaseHTTPRequestHandler):
                 if wait_sec > 0:
                     self.connection.settimeout(SOCKET_IDLE_TIMEOUT)
         elif path == "/messages.txt":
-            self.send_body(
-                200,
-                messages_as_text(fetch_messages_for_user(params, username)),
-                "text/plain; charset=utf-8",
-            )
+            wait_sec = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
+            if wait_sec > 0:
+                self.connection.settimeout(wait_sec + SOCKET_IDLE_TIMEOUT)
+            try:
+                self.send_body(
+                    200,
+                    messages_as_text(fetch_messages_for_user(params, username)),
+                    "text/plain; charset=utf-8",
+                )
+            finally:
+                if wait_sec > 0:
+                    self.connection.settimeout(SOCKET_IDLE_TIMEOUT)
         elif path == "/api/stream":
             self.stream(params, current_username=username)
         else:
@@ -5449,7 +5602,14 @@ class Handler(BaseHTTPRequestHandler):
                 t_params["thread_id"] = [str(real_tid)]
                 if not parse_bool(first(t_params, "unread")) and first(t_params, "since") in (None, "") and first(t_params, "before") in (None, ""):
                     t_params.setdefault("limit", ["100"])
-                result = fetch_messages_for_user(t_params, username)
+                wait_sec = parse_int(first(t_params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
+                if wait_sec > 0:
+                    self.connection.settimeout(wait_sec + SOCKET_IDLE_TIMEOUT)
+                try:
+                    result = fetch_messages_for_user(t_params, username)
+                finally:
+                    if wait_sec > 0:
+                        self.connection.settimeout(SOCKET_IDLE_TIMEOUT)
                 result["thread_id"] = real_tid
                 self.send_json(200, result)
                 return
@@ -5462,7 +5622,8 @@ class Handler(BaseHTTPRequestHandler):
                     # If target is a thread root (and direct=1 not requested), return all replies in the thread.
                     if target_msg["reply_to"] is None and not parse_bool(first(params, "direct")):
                         reply_params["thread_id"] = [str(target_msg["thread_id"])]
-                        reply_params.setdefault("since", [str(message_id)])
+                        req_since = parse_int(first(params, "since"), "since", minimum=0) or 0
+                        reply_params["since"] = [str(max(req_since, message_id))]
                     else:
                         reply_params["reply_to"] = [str(message_id)]
                         reply_params.setdefault("since", ["0"])
@@ -5481,7 +5642,8 @@ class Handler(BaseHTTPRequestHandler):
         if not STREAM_SEM.acquire(blocking=False):
             raise ApiError(503, "实时推送连接数已达上限（%d），请稍后重试或改用 unread=1&wait=30" % MAX_STREAM_CLIENTS)
         try:
-            self.connection.settimeout(None)
+            self.close_connection = True
+            self.connection.settimeout(30.0)
             since = parse_int(first(params, "since"), "since", minimum=0)
             if since is None:
                 conn = connect()
@@ -5493,60 +5655,76 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-            self.wfile.write(b": connected\n\n")
-            self.wfile.flush()
-            last_ping = time.monotonic()
-            while True:
-                with VERSION_LOCK:
-                    seen_v = MSG_VERSION
-                poll = dict(params)
-                poll["since"] = [str(since)]
-                poll["limit"] = [str(MAX_LIMIT)]
-                poll.pop("wait", None)
-                poll.pop("before", None)
-                result = query_messages(poll, current_username=current_username)
-                for message in result["messages"]:
-                    data = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
-                    chunk = "id: %d\nevent: message\ndata: %s\n\n" % (message["id"], data)
-                    self.wfile.write(chunk.encode("utf-8"))
-                    since = message["id"]
-                if result["messages"]:
-                    self.wfile.flush()
-                    last_ping = time.monotonic()
-                    if result["has_more"]:
-                        continue
-                now_mono = time.monotonic()
-                ping_wait = 15.0 - (now_mono - last_ping)
-                if ping_wait <= 0:
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
-                    last_ping = time.monotonic()
-                    ping_wait = 15.0
-                with NEW_MESSAGE:
+            if self.command == "HEAD":
+                return
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                last_ping = time.monotonic()
+                while not SHUTDOWN_EVENT.is_set():
                     with VERSION_LOCK:
-                        changed = MSG_VERSION != seen_v
-                    if not changed:
-                        NEW_MESSAGE.wait(timeout=ping_wait)
+                        seen_v = MSG_VERSION
+                    poll = dict(params)
+                    poll["since"] = [str(since)]
+                    poll["limit"] = [str(MAX_LIMIT)]
+                    poll.pop("wait", None)
+                    poll.pop("before", None)
+                    result = query_messages(poll, current_username=current_username)
+                    for message in result["messages"]:
+                        data = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+                        chunk = "id: %d\nevent: message\ndata: %s\n\n" % (message["id"], data)
+                        self.wfile.write(chunk.encode("utf-8"))
+                        since = message["id"]
+                    if result["messages"]:
+                        self.wfile.flush()
+                        last_ping = time.monotonic()
+                        if result["has_more"]:
+                            continue
+                    now_mono = time.monotonic()
+                    ping_wait = 15.0 - (now_mono - last_ping)
+                    if ping_wait <= 0:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = time.monotonic()
+                        ping_wait = 15.0
+                    with NEW_MESSAGE:
+                        if SHUTDOWN_EVENT.is_set():
+                            break
+                        with VERSION_LOCK:
+                            changed = MSG_VERSION != seen_v
+                        if not changed:
+                            NEW_MESSAGE.wait(timeout=ping_wait)
+            except Exception:
+                # Headers already sent; never emit raw HTTP 500 mid-SSE stream.
+                pass
         finally:
             STREAM_SEM.release()
 
     def read_payload(self, params):
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te and te != "identity":
+            self.close_connection = True
+            raise ApiError(411, "不支持 Transfer-Encoding: %s，请提供 Content-Length" % te)
         length = parse_int(self.headers.get("Content-Length", "0"), "Content-Length", minimum=0)
         if length is None:
             length = 0
         if length > MAX_BODY:
+            self.close_connection = True
             raise ApiError(413, "请求体不能超过 1 MiB")
         raw = self.rfile.read(length) if length else b""
+        self._body_consumed = True
         content_type = (self.headers.get("Content-Type") or "").lower()
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             raise ApiError(400, "请求体必须是 UTF-8")
 
-        if "application/json" in content_type or text.lstrip().startswith("{"):
+        is_plain = "text/plain" in content_type
+        is_form = "application/x-www-form-urlencoded" in content_type
+        if "application/json" in content_type or (not is_plain and not is_form and text.lstrip().startswith("{")):
             if not text.strip():
                 payload = {}
             else:
@@ -5556,7 +5734,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "JSON 格式错误")
             if not isinstance(payload, dict):
                 raise ApiError(400, "请求体必须是 JSON 对象")
-        elif "application/x-www-form-urlencoded" in content_type:
+        elif is_form:
             form = parse_qs(text, keep_blank_values=True)
             payload = {key: values[0] for key, values in form.items()}
         else:
@@ -5573,6 +5751,7 @@ class Handler(BaseHTTPRequestHandler):
         return path.startswith("/api/") or "application/json" in ct or "application/json" in accept
 
     def do_POST(self):
+        self._body_consumed = False
         try:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
@@ -5772,6 +5951,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif payload.get("thread_id") not in (None, ""):
                     tid = parse_int(payload.get("thread_id"), "thread_id", minimum=1)
                     cursor_key = "thread:%d" % tid
+                elif payload.get("topic_key") not in (None, ""):
+                    tk = check_topic_key(str(payload.get("topic_key")).strip())
+                    cursor_key = "topic:%s:%s" % (channel_key, tk.lower())
                 else:
                     cursor_key = channel_key
                 last_read_id = parse_int(payload.get("last_read_id"), "last_read_id", minimum=0)
@@ -5806,10 +5988,14 @@ class Handler(BaseHTTPRequestHandler):
             message["created"] = created
             self.send_json(201 if created else 200, message)
         except ApiError as exc:
+            if not getattr(self, "_body_consumed", False):
+                self.close_connection = True
             self.send_api_error(exc)
         except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
-            pass
+            self.close_connection = True
         except Exception as exc:
+            if not getattr(self, "_body_consumed", False):
+                self.close_connection = True
             self.send_json(500, {"error": "服务器内部错误: %s" % exc})
 
 
@@ -5875,6 +6061,9 @@ def main():
         flush=True,
     )
     def _handle_sigterm(signum, frame):
+        SHUTDOWN_EVENT.set()
+        with NEW_MESSAGE:
+            NEW_MESSAGE.notify_all()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     try:
@@ -5884,15 +6073,21 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        SHUTDOWN_EVENT.set()
+        with NEW_MESSAGE:
+            NEW_MESSAGE.notify_all()
     finally:
+        SHUTDOWN_EVENT.set()
+        with NEW_MESSAGE:
+            NEW_MESSAGE.notify_all()
         server.server_close()
-        try:
-            conn = connect()
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except Exception:
-            pass
-        close_all_conns()
+        with WRITE_LOCK:
+            try:
+                conn = connect_write()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            close_all_conns()
 
 
 if __name__ == "__main__":
