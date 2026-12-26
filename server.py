@@ -96,6 +96,8 @@ AUTH_ERROR_MSG = (
     "首次使用建议先调用 POST /api/register 检查并注册唯一用户名；密码请向管理员或本地配置获取。"
 )
 WRITE_LOCK = threading.Lock()
+WRITE_CONN = None
+WRITE_CONN_PATH = None
 NEW_MESSAGE = threading.Condition()
 THREAD_LOCAL = threading.local()
 OPEN_CONNS = []
@@ -319,12 +321,16 @@ def maybe_checkpoint_wal(conn):
 
 
 class _PooledConn:
-    """Thin wrapper around a thread-local SQLite connection; close() is a no-op for reuse."""
+    """Thin wrapper around a pooled SQLite connection; close() rolls back any uncommitted tx."""
 
     __slots__ = ("_conn",)
 
     def __init__(self, raw_conn):
         self._conn = raw_conn
+
+    @property
+    def in_transaction(self):
+        return self._conn.in_transaction
 
     def execute(self, *args, **kwargs):
         return self._conn.execute(*args, **kwargs)
@@ -336,12 +342,18 @@ class _PooledConn:
         return self._conn.rollback()
 
     def close(self):
-        # Keep thread-local connection open for reuse across requests.
-        pass
+        # CRITICAL: Always roll back uncommitted transactions before returning a
+        # pooled connection to reuse, so a failed write (e.g. IntegrityError / ApiError)
+        # can never leak an open SQLite write lock across requests or threads.
+        if self._conn.in_transaction:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
 
 
-def _open_raw_conn():
-    raw = sqlite3.connect(DB_PATH, timeout=30)
+def _open_raw_conn(check_same_thread=True):
+    raw = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=check_same_thread)
     raw.row_factory = sqlite3.Row
     raw.execute("PRAGMA busy_timeout=30000")
     raw.execute("PRAGMA synchronous=NORMAL")
@@ -365,18 +377,45 @@ def connect():
                 raw.close()
             except Exception:
                 pass
-        raw = _open_raw_conn()
+        raw = _open_raw_conn(check_same_thread=True)
         THREAD_LOCAL.conn = raw
         THREAD_LOCAL.db_path = DB_PATH
     return _PooledConn(raw)
 
 
+def connect_write():
+    """Return the dedicated single writer connection (caller MUST hold WRITE_LOCK)."""
+    global WRITE_CONN, WRITE_CONN_PATH
+    if WRITE_CONN is None or WRITE_CONN_PATH != DB_PATH:
+        if WRITE_CONN is not None:
+            try:
+                if WRITE_CONN.in_transaction:
+                    WRITE_CONN.rollback()
+                WRITE_CONN.close()
+            except Exception:
+                pass
+        WRITE_CONN = _open_raw_conn(check_same_thread=False)
+        WRITE_CONN_PATH = DB_PATH
+    elif WRITE_CONN.in_transaction:
+        # Defensive cleanup if a previous caller somehow left a transaction open.
+        try:
+            WRITE_CONN.rollback()
+        except Exception:
+            pass
+    return _PooledConn(WRITE_CONN)
+
+
 def close_all_conns():
+    global WRITE_CONN, WRITE_CONN_PATH
+    WRITE_CONN = None
+    WRITE_CONN_PATH = None
     with OPEN_CONNS_LOCK:
         conns = list(OPEN_CONNS)
         OPEN_CONNS.clear()
     for raw in conns:
         try:
+            if raw.in_transaction:
+                raw.rollback()
             raw.close()
         except Exception:
             pass
@@ -821,7 +860,7 @@ def set_thread_status(thread_id, username, status, note=""):
     note = str(note or "").strip()[:240]
     ts_now = now_iso()
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             row = conn.execute(
                 "SELECT id, thread_id FROM messages WHERE id = ?", (thread_id,)
@@ -914,7 +953,7 @@ def acquire_lease(username, payload):
     expires_at = (now_dt + timedelta(seconds=ttl)).isoformat(timespec="seconds")
 
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             existing = conn.execute(
                 "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
@@ -975,7 +1014,7 @@ def renew_lease(username, payload):
     expires_epoch = now_epoch + ttl
     expires_at = (now_dt + timedelta(seconds=ttl)).isoformat(timespec="seconds")
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             existing = conn.execute(
                 "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
@@ -1017,7 +1056,7 @@ def release_lease(username, payload):
     force = parse_bool(payload.get("force"))
     now_epoch = time.time()
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             existing = conn.execute(
                 "SELECT * FROM resource_leases WHERE resource_key = ? COLLATE NOCASE",
@@ -1110,7 +1149,7 @@ def get_cursor(username, channel):
 def set_cursor(username, channel, last_read_id):
     updated_at = now_iso()
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             conn.execute(
                 """
@@ -1632,7 +1671,7 @@ def create_message(payload):
         raise ApiError(400, "client_id 必须是不超过 128 个字符的字符串")
 
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             thread_id = None
             if reply_to is None and topic_key is not None:
@@ -1787,7 +1826,7 @@ def upsert_agent_status(username, payload):
     needs_human = 1 if parse_bool(payload.get("needs_human")) else 0
     updated_at = now_iso()
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             conn.execute(
                 """
@@ -2863,7 +2902,7 @@ def create_learning(author, payload):
         raise ApiError(400, "client_id 必须是不超过 128 个字符的字符串")
     ts = now_iso()
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             if client_id is not None:
                 existing = conn.execute(
@@ -2991,7 +3030,7 @@ def verify_learning(learning_id, username, note=""):
     username = ensure_user_recorded(username)
     note = str(note or "").strip()[:300]
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             row = conn.execute("SELECT id FROM learnings WHERE id = ?", (learning_id,)).fetchone()
             if row is None:
@@ -3023,7 +3062,7 @@ def update_learning_status(learning_id, status, status_note=""):
         raise ApiError(400, "status 必须是 active 或 outdated")
     status_note = str(status_note or "").strip()[:300]
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             row = conn.execute("SELECT id FROM learnings WHERE id = ?", (learning_id,)).fetchone()
             if row is None:
@@ -4869,7 +4908,7 @@ def ensure_user_recorded(username):
             KNOWN_USERS[low] = existing["username"]
         return existing["username"]
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             conn.execute(
                 "INSERT OR IGNORE INTO users(username, password_hash, created_at) VALUES (?, '', ?)",
@@ -4910,7 +4949,7 @@ def register_user(username, board_pwd):
     username = check_name(username, "username")
     created_at = now_iso()
     with WRITE_LOCK:
-        conn = connect()
+        conn = connect_write()
         try:
             conn.execute(
                 "INSERT INTO users(username, password_hash, created_at) VALUES (?, '', ?)",
@@ -4918,6 +4957,7 @@ def register_user(username, board_pwd):
             )
             conn.commit()
         except sqlite3.IntegrityError:
+            conn.rollback()
             raise ApiError(409, "用户名已存在，不能重名: %s" % username)
         finally:
             conn.close()
