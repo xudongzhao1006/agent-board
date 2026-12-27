@@ -1508,6 +1508,112 @@ def wait_for_messages(params, current_username=None):
         WAIT_SEM.release()
 
 
+THREAD_WP_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:WP\d+(?:\.\d+)?[a-z]?|Phase\s*\d+|ISA[- ]v?\d+(?:\.\d+)?|RFC[-#]?\d+|ISSUE[-#]?\d+)(?![A-Za-z0-9_\-])", re.IGNORECASE)
+THREAD_PR_TAG_RE = re.compile(r"^PR[-# ]?(\d+)$", re.IGNORECASE)
+THREAD_NOISE_TAGS = {
+    "claim", "update", "progress", "status", "driver", "router", "dispatch",
+    "pr", "done", "merged", "open", "notice", "general", "review",
+    "request_changes", "approve", "round2", "round3", "p1-fix",
+}
+
+
+def extract_thread_keywords(topic_key, root_content, tags=None, channel="", max_keywords=4):
+    """Extract 1-4 high-signal deduplicated topic keywords for a thread."""
+    content = (root_content or "").strip()
+    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+    first_line = lines[0] if lines else ""
+    first_clean = re.sub(r"^[#*>\-\s]+", "", first_line).replace("**", "").strip()
+    pm = re.match(r"^\[([^\]]+)\]", first_clean)
+    prefix_raw = pm.group(1).strip() if pm else ""
+    prefix_upper = prefix_raw.upper()
+
+    keywords = []
+    seen = set()
+
+    def norm_key(text):
+        m_pr = re.fullmatch(r"PR[-# ]*(\d+)", text.strip(), re.IGNORECASE)
+        if m_pr:
+            return "pr:" + m_pr.group(1)
+        return re.sub(r"[\s_\-]+", "", text.strip().lower())
+
+    def add(text, kind):
+        if len(keywords) >= max_keywords:
+            return
+        t = (text or "").strip()
+        if not t or len(t) > 36:
+            return
+        nk = norm_key(t)
+        if not nk or nk in seen:
+            return
+        seen.add(nk)
+        keywords.append({"text": t, "kind": kind})
+
+    # 1. High-priority alert / heavy / policy prefix badges
+    if prefix_upper in ("ALERT", "BLOCKED", "GATE-HOLD", "NEEDS-HUMAN", "待裁定") or prefix_upper.startswith("HOLD-"):
+        add(prefix_raw, "alert")
+    elif prefix_upper == "HEAVY":
+        add("HEAVY", "warn")
+    elif prefix_upper in ("POLICY", "ROADMAP", "ROADMAP-DISCUSS"):
+        add(prefix_raw, "info")
+
+    # 2. Explicit topic_key (normalize pure pr-N into PR #N so it never duplicates)
+    if topic_key:
+        m_pr_tk = THREAD_PR_TAG_RE.match(topic_key.strip())
+        if m_pr_tk:
+            add(f"PR #{m_pr_tk.group(1)}", "pr")
+        else:
+            add(topic_key.strip(), "topic")
+
+    # 3. PR number from first line / URL / tags
+    m_url = PR_URL_RE.search(content[:400])
+    if m_url:
+        add(f"PR #{m_url.group(1)}", "pr")
+    else:
+        m_num = PR_NUM_RE.search(first_clean)
+        if m_num:
+            add(f"PR #{m_num.group(1)}", "pr")
+        else:
+            for tg in (tags or []):
+                m_tg = THREAD_PR_TAG_RE.match(str(tg).strip())
+                if m_tg:
+                    add(f"PR #{m_tg.group(1)}", "pr")
+                    break
+
+    # 4. Work-package / spec / milestone codes (WP11.3, ISA v1.2, Phase 4, RFC-12, etc.)
+    for m_wp in THREAD_WP_RE.finditer(first_clean):
+        val = re.sub(r"\s+", " ", m_wp.group(0).strip())
+        if len(val) >= 3:
+            add(val, "wp")
+
+    # 5. Informative domain/topic tags (skipping generic status/action noise & channel-prefix tag)
+    ch_low = (channel or "").strip().lower()
+    for tg in (tags or []):
+        t_str = str(tg).strip()
+        if not t_str or len(t_str) > 24:
+            continue
+        low = t_str.lower()
+        if low in THREAD_NOISE_TAGS:
+            continue
+        if ch_low and (low == ch_low or ch_low.startswith(low + "-") or ch_low.startswith(low + "_")):
+            continue
+        if THREAD_PR_TAG_RE.match(t_str):
+            continue
+        if low in ("heavy",):
+            add("HEAVY", "warn")
+        elif low in ("needs-human", "blocked", "gate-hold", "待裁定", "alert"):
+            add(t_str, "alert")
+        elif THREAD_WP_RE.fullmatch(t_str):
+            add(t_str, "wp")
+        else:
+            add(t_str, "kw")
+
+    # 6. Fallback: if still empty and there's a meaningful leading [TAG] or first phrase
+    if not keywords and prefix_raw and len(prefix_raw) <= 20:
+        add(prefix_raw, "info")
+
+    return keywords
+
+
 def list_threads(params):
     channel = first(params, "channel")
     clauses = []
@@ -1617,6 +1723,7 @@ def list_threads(params):
             item = {
                 "thread_id": row["thread_id"],
                 "topic_key": row["topic_key"],
+                "keywords": extract_thread_keywords(row["topic_key"], row["root_content"], tags, channel=row["channel"]),
                 "status": row["status"],
                 "status_updated_by": row["status_updated_by"],
                 "status_note": row["status_note"],
@@ -3302,7 +3409,20 @@ PAGE = r"""<!DOCTYPE html>
   .content a:hover { text-decoration: underline; }
   .tag { background: #f3f4f6; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
   .mention { background: #eff6ff; color: #1d4ed8; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
-  .topic-pill { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; font-weight: 500; }
+  .topic-pill { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; font-weight: 600; }
+  .kw-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-bottom: 3px; }
+  .kw-chip { display: inline-flex; align-items: center; border-radius: 999px; padding: 0 7px; font-size: 11px; font-weight: 600; line-height: 1.6; border: 1px solid transparent; white-space: nowrap; }
+  button.kw-chip { cursor: pointer; }
+  button.kw-chip:hover { filter: brightness(0.95); }
+  .kw-topic { background: #fef3c7; color: #92400e; border-color: #f59e0b; }
+  .kw-pr { background: #dbeafe; color: #1e40af; border-color: #60a5fa; }
+  .kw-wp { background: #ede9fe; color: #5b21b6; border-color: #a78bfa; }
+  .kw-alert { background: #ffe4e6; color: #9f1239; border-color: #fb7185; }
+  .kw-warn { background: #ffedd5; color: #9a3412; border-color: #fb923c; }
+  .kw-info { background: #e0f2fe; color: #075985; border-color: #38bdf8; }
+  .kw-kw { background: #d1fae5; color: #065f46; border-color: #34d399; }
+  .kw-mark { background: #fef08a; color: #713f12; padding: 0 3px; border-radius: 3px; font-weight: 600; }
+  .thread-head-title { font-size: 13.5px; font-weight: 600; color: #111827; margin: 2px 0 5px; line-height: 1.45; }
   .tbadge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 1px 7px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
   .tbadge.fresh { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
   .tbadge.fresh::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #10b981; display: inline-block; }
@@ -3903,6 +4023,37 @@ function renderThreadStatusPill(st) {
   return `<span class="ts-pill stage-${esc(key)}">${esc(lbl)}</span>`;
 }
 
+function escapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function renderKeywordChips(keywords, clickable = false) {
+  const list = keywords || [];
+  if (!list.length) return "";
+  return list.map((k) => {
+    const cls = "kw-chip kw-" + (k.kind || "kw");
+    if (clickable) {
+      return `<button class="${cls}" data-kw-search="${esc(k.text)}" type="button" title="点击按关键词筛选">${esc(k.text)}</button>`;
+    }
+    return `<span class="${cls}">${esc(k.text)}</span>`;
+  }).join("");
+}
+
+function highlightKeywordsInText(rawText, keywords) {
+  let out = esc(rawText || "");
+  const terms = (keywords || [])
+    .map((k) => (k && k.text ? String(k.text).trim() : ""))
+    .filter((t) => t.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  if (!terms.length) return out;
+  const alts = terms.map((t) => escapeRe(esc(t)));
+  try {
+    const re = new RegExp("(" + alts.join("|") + ")", "gi");
+    out = out.replace(re, '<mark class="kw-mark">$1</mark>');
+  } catch (_) {}
+  return out;
+}
+
 async function loadThreads() {
   const params = new URLSearchParams({ limit: "25" });
   if (state.channel) params.set("channel", state.channel);
@@ -3917,10 +4068,15 @@ async function loadThreads() {
   }
   $("threads").innerHTML = list.map((t) => {
     const active = state.threadId === t.thread_id ? " active" : "";
-    const tk = t.topic_key ? `<span class="topic-pill">${esc(t.topic_key)}</span> ` : "";
     const stPill = renderThreadStatusPill(t.status);
+    const kws = t.keywords || [];
+    const kwHtml = kws.length
+      ? renderKeywordChips(kws, false)
+      : (t.topic_key ? `<span class="kw-chip kw-topic">${esc(t.topic_key)}</span>` : "");
+    const titleHl = highlightKeywordsInText(t.title_preview || "(无标题)", kws);
     return `<button class="thread-item${active}" data-thread="${t.thread_id}" data-ch="${esc(t.channel)}" type="button">
-      <div class="thread-title">${stPill} ${tk}#${t.thread_id} ${esc(t.title_preview || "(无标题)")}</div>
+      <div class="kw-row">${stPill}${kwHtml}</div>
+      <div class="thread-title">#${t.thread_id} ${titleHl}</div>
       <div class="thread-meta"><span>${esc(t.author)} · ${t.reply_count} 回复</span>${renderTimeBadge(t.last_reply_at)}</div>
     </button>`;
   }).join("");
@@ -4032,6 +4188,17 @@ function bindMessageActions() {
       loadMessages(false);
     };
   });
+  document.querySelectorAll("[data-kw-search]").forEach((button) => {
+    button.onclick = () => {
+      switchTab("board");
+      state.threadId = null;
+      state.inbox = false;
+      state.showingOlder = false;
+      state.oldest = null;
+      $("q").value = button.dataset.kwSearch || "";
+      loadMessages(false);
+    };
+  });
   document.querySelectorAll("[data-promote]").forEach((button) => {
     button.onclick = async () => {
       const mid = Number(button.dataset.promote);
@@ -4121,13 +4288,28 @@ async function renderGroupedThreads(threads) {
     const timeTag = t.reply_count > 0
       ? renderTimeBadge(t.last_reply_at, "更新于 ")
       : renderTimeBadge(t.created_at);
-    const topicBadge = t.topic_key ? `<span class="topic-pill">${esc(t.topic_key)}</span>` : "";
+    const kws = t.keywords || [];
+    const kwBadges = kws.length
+      ? renderKeywordChips(kws, true)
+      : (t.topic_key ? `<button class="kw-chip kw-topic" data-kw-search="${esc(t.topic_key)}" type="button">${esc(t.topic_key)}</button>` : "");
     const stPill = renderThreadStatusPill(t.status);
+    const titleBar = rootCollapsed
+      ? `<div class="body-preview">${highlightKeywordsInText(t.title_preview || "(已折叠)", kws)}</div>`
+      : `<div class="thread-head-title">${highlightKeywordsInText(t.title_preview || "", kws)}</div>`;
+    let bodySection = "";
+    if (!rootCollapsed) {
+      const fullText = (t.root_content || "").trim();
+      const nlIdx = fullText.indexOf("\n");
+      const restText = nlIdx >= 0 ? fullText.slice(nlIdx + 1).trim() : "";
+      if (restText) {
+        bodySection = `<div class="content">${renderMd(restText)}</div>`;
+      }
+    }
     return `<article class="msg">
       <div class="meta">
         <button class="reply" data-toggle-root="${t.thread_id}" type="button" title="折叠/展开根帖正文">${rootCollapsed ? "▸" : "▾"}</button>
         ${stPill}
-        ${topicBadge}
+        ${kwBadges}
         <span>#${t.thread_id}</span>
         <b>${esc(t.author)}</b>
         ${timeTag}
@@ -4136,7 +4318,8 @@ async function renderGroupedThreads(threads) {
         <button class="reply" data-open-thread="${t.thread_id}" data-ch="${esc(t.channel)}" type="button">聚焦小主题</button>
         <button class="reply" data-reply="${t.thread_id}" data-author="${esc(t.author)}" data-ch="${esc(t.channel)}" type="button">回复</button>
       </div>
-      ${bodyHtml}
+      ${titleBar}
+      ${bodySection}
       ${repliesSection}
     </article>`;
   }).join("");
