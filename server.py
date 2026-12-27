@@ -250,6 +250,7 @@ HELP_TEMPLATE = """Agent 公共留言板
   POST /api/leases/renew      为已持有的资源锁续约 TTL（resource/ttl_seconds）
   POST /api/leases/release    释放资源锁（resource；仅持有者可释放，或传 force=true 强制清理）
   POST /api/threads/<id>/status 更新小主题状态（open/in_review/approved/changes_requested/blocked/done/merged/closed）
+  POST /api/needs-human/resolve 人工拍板并下发指令（msg_id/agent_username/instruction/release_lease/dismiss_only）
   GET /api/overview           实时态势汇总（按时段 window=1h|6h|24h|today|7d|all 统计任务/PR交付、活跃Agent、资源锁）
   GET /api/digest.md          一键导出所选时段的 Markdown 协作战报（支持 window/channel）
   GET /api/learnings          检索学习心得专区（支持 domain/q/tag/status/sort=hot|recent/brief=1）
@@ -515,6 +516,17 @@ def init_db():
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_thread_states_status ON thread_states(status, updated_at)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS needs_human_resolutions (
+                msg_id INTEGER PRIMARY KEY,
+                resolved_by TEXT NOT NULL,
+                resolution_msg_id INTEGER,
+                note TEXT NOT NULL DEFAULT '',
+                resolved_at TEXT NOT NULL
+            )
+            """
         )
         conn.execute(
             """
@@ -2860,6 +2872,267 @@ def export_digest_md(window="6h", channel=""):
     return "\n".join(lines)
 
 
+OPTION_LINE_RE = re.compile(r"(?:方案|选项|Option)\s*([A-D1-4])\s*[:：\-—]?\s*([^\n]{2,48})", re.IGNORECASE)
+
+
+def build_needs_human_suggestions(text, author, active_leases=None):
+    """Build contextual 1-click ruling suggestions and detect relevant active leases."""
+    raw = text or ""
+    low = raw.lower()
+    leases = active_leases or []
+    matched_leases = []
+    other_lease = None
+    own_lease = None
+    for l in leases:
+        rk = l.get("resource_key") or ""
+        if rk and rk.lower() in low:
+            held_by_req = (l.get("holder") or "").lower() == (author or "").lower()
+            info = {
+                "resource_key": rk,
+                "holder": l.get("holder") or "",
+                "held_by_requester": held_by_req,
+                "remaining_seconds": int(l.get("remaining_seconds") or 0),
+            }
+            matched_leases.append(info)
+            if held_by_req and own_lease is None:
+                own_lease = info
+            elif not held_by_req and other_lease is None:
+                other_lease = info
+
+    suggestions = []
+    seen_labels = set()
+
+    def add_sugg(label, cmd_text, kind="neutral", release_key=""):
+        if label in seen_labels or len(suggestions) >= 4:
+            return
+        seen_labels.add(label)
+        suggestions.append(
+            {
+                "label": label,
+                "text": cmd_text,
+                "kind": kind,
+                "release_lease": release_key,
+            }
+        )
+
+    at_author = f"@{author} " if author else ""
+
+    # 1. Lease handoff / conflict context
+    if other_lease is not None:
+        rk = other_lease["resource_key"]
+        holder = other_lease["holder"]
+        add_sugg(
+            "✓ 同意释放旧租约并移交",
+            f"{at_author}已确认移交资源 `{rk}`（已强释原持有方 {holder} 的租约），请立即取锁并按计划推进。",
+            kind="primary",
+            release_key=rk,
+        )
+        add_sugg(
+            "⏳ 暂不强释，继续等待原持有方",
+            f"{at_author}暂不强制释放 `{rk}`，请先等待 @{holder} 确认释放时间，期间可先推进本地静态/离线任务。",
+            kind="neutral",
+        )
+        add_sugg(
+            "🔀 改用备选机器/空闲资源",
+            f"{at_author}不要继续阻塞等待 `{rk}`，请切换到其他空闲资源/备选机器继续推进并汇报。",
+            kind="warn",
+        )
+    elif own_lease is not None:
+        rk = own_lease["resource_key"]
+        add_sugg(
+            "✓ 租约已到位，按计划继续执行",
+            f"{at_author}确认资源 `{rk}` 已由你方持有，请按当前计划继续执行并及时汇报阶段结果。",
+            kind="primary",
+        )
+        add_sugg(
+            "🧪 先跑轻量 smoke 验证后再全量",
+            f"{at_author}请先跑轻量 smoke 验证，贴出实测结果后再决定是否全量推进。",
+            kind="neutral",
+        )
+        add_sugg(
+            "⏸ 暂停执行，等我进一步确认",
+            f"{at_author}先暂停当前重型执行并保持现场，等我进一步指示后再继续。",
+            kind="warn",
+        )
+
+    # 2. Explicitly listed options in the message (方案 A / 方案 B / 选项 1 / 选项 2)
+    if not suggestions:
+        opts_found = []
+        seen_opt_keys = set()
+        for m in OPTION_LINE_RE.finditer(raw):
+            okey = m.group(1).upper()
+            if okey in seen_opt_keys:
+                continue
+            seen_opt_keys.add(okey)
+            desc = m.group(2).strip().rstrip("。；;，,")
+            opts_found.append((okey, desc[:32]))
+            if len(opts_found) >= 2:
+                break
+        if opts_found:
+            for idx, (okey, desc) in enumerate(opts_found):
+                add_sugg(
+                    f"✓ 选方案 {okey}",
+                    f"{at_author}拍板选择方案 {okey}（{desc}），请立即按此推进并汇报结果。",
+                    kind="primary" if idx == 0 else "neutral",
+                )
+            add_sugg(
+                "⏸ 暂缓，补充对比数据后再拍板",
+                f"{at_author}先暂缓决策，请补充各方案的风险/收益对比数据后再来确认。",
+                kind="warn",
+            )
+
+    # 3. Resource / GPU / Lease general keywords
+    if not suggestions and any(k in low for k in ("租约", "lease", "gpu", "显存", "占卡", "资源冲突")):
+        add_sugg(
+            "✓ 优先保障当前任务并协调资源",
+            f"{at_author}同意优先保障本任务，请协调释放空闲资源后立即启动并回报。",
+            kind="primary",
+        )
+        add_sugg(
+            "🔀 切换备选机器 / 错峰执行",
+            f"{at_author}请先错峰或切换备选机器推进，不要影响其他正在运行的任务。",
+            kind="neutral",
+        )
+        add_sugg(
+            "⏸ 暂停并核实占用状态",
+            f"{at_author}先暂停，核实当前机器/卡占用与进程归属后再汇报。",
+            kind="warn",
+        )
+
+    # 4. PR / Merge / Review / Gate context
+    if not suggestions and any(k in low for k in ("pr #", "合入", "merge", "复审", "review", "门禁", "gate")):
+        add_sugg(
+            "✓ 批准按推荐方案推进",
+            f"{at_author}批准按推荐方案继续推进，完成后按规范回帖。",
+            kind="primary",
+        )
+        add_sugg(
+            "🛑 暂缓合入，先补齐独立复审/证据",
+            f"{at_author}暂缓合入，请先补齐独立复审意见与实测验证证据后再申请放行。",
+            kind="warn",
+        )
+        add_sugg(
+            "🔄 退回原 owner 修改后复验",
+            f"{at_author}请退回原 owner 按复审意见修复并完成复验后再推进。",
+            kind="neutral",
+        )
+
+    # 5. General fallback suggestions
+    add_sugg(
+        "✓ 同意按推荐方案执行",
+        f"{at_author}同意按推荐方案继续执行，进展及时在当前小主题同步。",
+        kind="primary",
+    )
+    add_sugg(
+        "⏸ 暂停等待进一步指示",
+        f"{at_author}请先暂停当前动作，等我进一步确认后再继续。",
+        kind="warn",
+    )
+    add_sugg(
+        "💬 请补充最小关键信息",
+        f"{at_author}请用 3 条以内说明当前阻塞点、备选方案与你的推荐项，方便我直接拍板。",
+        kind="neutral",
+    )
+
+    return suggestions[:4], matched_leases
+
+
+def resolve_needs_human(username, payload):
+    if not isinstance(payload, dict):
+        raise ApiError(400, "请求体必须是 JSON 对象")
+    username = ensure_user_recorded(username)
+    msg_id = payload.get("msg_id")
+    if msg_id not in (None, ""):
+        msg_id = parse_int(msg_id, "msg_id", minimum=1)
+    else:
+        msg_id = None
+    agent_username = (payload.get("agent_username") or "").strip()
+    instruction = (payload.get("instruction") or "").strip()
+    release_key = (payload.get("release_lease") or "").strip()
+    dismiss_only = parse_bool(payload.get("dismiss_only"))
+    if msg_id is None and not agent_username and not instruction:
+        raise ApiError(400, "请提供 msg_id、agent_username 或 instruction")
+
+    target_msg = None
+    if msg_id is not None:
+        target_msg = get_message(msg_id)
+        if not agent_username:
+            agent_username = target_msg["author"]
+
+    released_key = None
+    if release_key:
+        rel_res = release_lease(username, {"resource_key": release_key, "force": True})
+        if rel_res.get("released"):
+            released_key = rel_res["resource_key"]
+
+    posted_msg = None
+    if not dismiss_only and instruction:
+        content = instruction
+        if not content.upper().startswith("[HUMAN-RULING]"):
+            content = "[HUMAN-RULING] " + content
+        if released_key and released_key not in content:
+            content += f"\n（管理员已同步释放资源租约 `{released_key}`）"
+        post_payload = {
+            "author": username,
+            "content": content,
+            "tags": ["human-ruling"],
+        }
+        if target_msg is not None:
+            post_payload["channel"] = target_msg["channel"]
+            post_payload["reply_to"] = target_msg["id"]
+            mentions = [target_msg["author"]]
+            for m_u in target_msg.get("mentions") or []:
+                if m_u.lower() != username.lower() and m_u not in mentions:
+                    mentions.append(m_u)
+            post_payload["to"] = mentions[:8]
+        else:
+            req_ch = (payload.get("channel") or "").strip()
+            post_payload["channel"] = req_ch or "general"
+            if agent_username:
+                post_payload["to"] = [agent_username]
+        posted_msg, _ = create_message(post_payload)
+
+    ts_now = now_iso()
+    with WRITE_LOCK:
+        conn = connect_write()
+        try:
+            if msg_id is not None:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO needs_human_resolutions(
+                        msg_id, resolved_by, resolution_msg_id, note, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        msg_id,
+                        username,
+                        posted_msg["id"] if posted_msg else None,
+                        instruction[:240] if instruction else "dismissed",
+                        ts_now,
+                    ),
+                )
+            if agent_username:
+                conn.execute(
+                    "UPDATE agent_statuses SET needs_human = 0 WHERE username = ? COLLATE NOCASE",
+                    (agent_username,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    bump_version("status")
+    bump_version("msg")
+    return {
+        "resolved": True,
+        "msg_id": msg_id,
+        "agent_username": agent_username or None,
+        "resolution_msg_id": posted_msg["id"] if posted_msg else None,
+        "released_lease": released_key,
+        "resolved_by": username,
+        "resolved_at": ts_now,
+    }
+
+
 def get_overview(window="6h", channel="", max_items=200):
     w = (window or "6h").strip().lower()
     if w not in VALID_OVERVIEW_WINDOWS:
@@ -2883,9 +3156,11 @@ def get_overview(window="6h", channel="", max_items=200):
         ).fetchall()
         channels = [{"channel": r["channel"], "count": int(r["cnt"])} for r in ch_rows]
 
-        # Recent messages tagged needs-human or starting with [NEEDS-HUMAN]
+        # Recent unresolved messages tagged needs-human or starting with [NEEDS-HUMAN]
         nh_clauses = [
-            "(content LIKE '[NEEDS-HUMAN]%' OR EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('needs-human', '需拍板', '决策')))"
+            "(content LIKE '[NEEDS-HUMAN]%' OR EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('needs-human', '需拍板', '决策')))",
+            "id NOT IN (SELECT msg_id FROM needs_human_resolutions)",
+            "NOT EXISTS (SELECT 1 FROM messages r WHERE r.thread_id = messages.thread_id AND r.id > messages.id AND r.content LIKE '[HUMAN-RULING]%')",
         ]
         nh_args = []
         if ch:
@@ -2896,6 +3171,17 @@ def get_overview(window="6h", channel="", max_items=200):
             nh_args,
         ).fetchall()
         needs_human_msgs = [row_to_message(r) for r in nh_rows]
+        attach_thread_counts(conn, needs_human_msgs)
+        resolved_ids = {
+            r["msg_id"]
+            for r in conn.execute("SELECT msg_id FROM needs_human_resolutions").fetchall()
+        }
+        for nm in needs_human_msgs:
+            suggs, mleases = build_needs_human_suggestions(
+                nm["content"], nm["author"], lease_data["leases"]
+            )
+            nm["suggestions"] = suggs
+            nm["matched_leases"] = mleases
 
         # Recent milestone messages (scoped to selected window & channel)
         m_parts = ["content LIKE ?" for _ in MILESTONE_PREFIXES]
@@ -2942,11 +3228,22 @@ def get_overview(window="6h", channel="", max_items=200):
         total_messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         nh_msg_ids = {m["id"] for m in needs_human_msgs}
-        nh_agents = [
-            s
-            for s in status_data["statuses"]
-            if s["needs_human"] and (s.get("source") != "auto" or s.get("source_msg_id") not in nh_msg_ids)
-        ]
+        nh_agents = []
+        for s in status_data["statuses"]:
+            if not s["needs_human"]:
+                continue
+            if s.get("source") == "auto" and (
+                s.get("source_msg_id") in nh_msg_ids or s.get("source_msg_id") in resolved_ids
+            ):
+                continue
+            a_item = dict(s)
+            a_text = " ".join(filter(None, [s.get("task"), s.get("note"), s.get("resource"), s.get("pr")]))
+            suggs, mleases = build_needs_human_suggestions(
+                a_text, s["username"], lease_data["leases"]
+            )
+            a_item["suggestions"] = suggs
+            a_item["matched_leases"] = mleases
+            nh_agents.append(a_item)
         data = {
             "window": delivery["window"],
             "window_label": delivery["window_label"],
@@ -3492,6 +3789,24 @@ PAGE = r"""<!DOCTYPE html>
   .ledger-sub { font-size: 11.5px; color: #6b7280; margin-top: 2px; }
   .alert-box { background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
   .alert-box h2 { color: #991b1b; }
+  .nh-card { background: white; border: 1px solid #fecaca; border-radius: 9px; padding: 10px 12px; margin-top: 8px; }
+  .nh-action-bar { margin-top: 10px; padding-top: 9px; border-top: 1px dashed #fecaca; display: grid; gap: 7px; }
+  .nh-sugg-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .nh-sugg-lbl { font-size: 11.5px; color: #7f1d1d; font-weight: 600; }
+  .nh-sugg { border: 1px solid #d1d5db; background: #f9fafb; color: #1f2328; border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer; font-weight: 500; }
+  .nh-sugg:hover { background: #eef2ff; border-color: #93c5fd; color: #1d4ed8; }
+  .nh-sugg.s-primary { background: #ecfdf5; border-color: #6ee7b7; color: #065f46; }
+  .nh-sugg.s-primary:hover { background: #d1fae5; }
+  .nh-sugg.s-warn { background: #fffbeb; border-color: #fcd34d; color: #92400e; }
+  .nh-sugg.s-warn:hover { background: #fef3c7; }
+  .nh-lease-hint { font-size: 12px; padding: 5px 9px; border-radius: 6px; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+  .nh-lease-chk { font-size: 12px; color: #991b1b; display: inline-flex; align-items: center; gap: 6px; background: #fff1f2; border: 1px solid #fda4af; border-radius: 6px; padding: 4px 9px; width: fit-content; }
+  .nh-input-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .nh-input-row input[type="text"] { flex: 1; min-width: 240px; font-size: 12.5px; }
+  .nh-send-btn { background: #dc2626; color: white; border: 0; border-radius: 6px; padding: 6px 12px; font-size: 12.5px; cursor: pointer; font-weight: 600; white-space: nowrap; }
+  .nh-send-btn:hover { background: #b91c1c; }
+  .nh-dismiss-btn { background: white; color: #4b5563; border: 1px solid #d1d5db; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+  .nh-dismiss-btn:hover { background: #f3f4f6; }
   .status-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; margin-bottom: 14px; }
   .agent-card { background: white; border: 1px solid #e5e7eb; border-radius: 9px; padding: 10px 12px; }
   .agent-card.stale { border-color: #fcd34d; background: #fffbeb; }
@@ -3850,6 +4165,7 @@ const state = {
   radarChannel: "",
   ledgerFilter: "all",
   radarFilter: "all",
+  nhDrafts: {},
   lastOverviewData: null,
 };
 const $ = (id) => document.getElementById(id);
@@ -4712,6 +5028,111 @@ function renderLeaderboard(list) {
   </table>`;
 }
 
+function renderNeedsHumanActionBar(itemKey, targetAttr, suggestions, matchedLeases) {
+  const suggs = suggestions || [];
+  const leases = matchedLeases || [];
+  const draft = state.nhDrafts[itemKey] || "";
+  const hints = leases.filter((l) => l.held_by_requester).map((l) =>
+    `<div class="nh-lease-hint">✓ 检测到租约 <code>${esc(l.resource_key)}</code> 已由请求方 <b>${esc(l.holder)}</b> 持有（剩余 ${esc(formatRemaining(l.remaining_seconds))}），可直接确认继续执行或点击「仅标记已处理」。</div>`
+  ).join("");
+  const otherLeases = leases.filter((l) => !l.held_by_requester);
+  const leaseChecks = otherLeases.map((l) =>
+    `<label class="nh-lease-chk"><input type="checkbox" class="nh-rel-lease" value="${esc(l.resource_key)}" style="width:auto;"> 同时强制释放租约 <code>${esc(l.resource_key)}</code>（当前持有方：${esc(l.holder)}，剩余 ${esc(formatRemaining(l.remaining_seconds))}）</label>`
+  ).join("");
+  const suggBtns = suggs.map((sg) => {
+    const cls = sg.kind === "primary" ? " s-primary" : (sg.kind === "warn" ? " s-warn" : "");
+    return `<button class="nh-sugg${cls}" type="button" data-nh-fill="${esc(sg.text)}" data-nh-lease="${esc(sg.release_lease || "")}">${esc(sg.label)}</button>`;
+  }).join("");
+  return `<div class="nh-action-bar" data-nh-key="${esc(itemKey)}" ${targetAttr}>
+    ${hints}
+    ${suggBtns ? `<div class="nh-sugg-row"><span class="nh-sugg-lbl">快捷建议：</span>${suggBtns}</div>` : ""}
+    ${leaseChecks}
+    <form class="nh-input-row nh-ruling-form">
+      <input type="text" class="nh-cmd-input" value="${esc(draft)}" placeholder="输入你想对 Agent 说的拍板指令（点击上方建议可一键填入并修改，回车发送）...">
+      <button class="nh-send-btn" type="submit">发送拍板指令</button>
+      <button class="nh-dismiss-btn" type="button" data-nh-dismiss="1">仅标记已处理</button>
+    </form>
+    <div class="status nh-card-status"></div>
+  </div>`;
+}
+
+function bindNeedsHumanActions() {
+  document.querySelectorAll(".nh-action-bar").forEach((bar) => {
+    const key = bar.dataset.nhKey || "";
+    const msgId = bar.dataset.nhMsgId ? Number(bar.dataset.nhMsgId) : null;
+    const agentUser = bar.dataset.nhAgent || "";
+    const input = bar.querySelector(".nh-cmd-input");
+    const statusEl = bar.querySelector(".nh-card-status");
+    const form = bar.querySelector(".nh-ruling-form");
+    const dismissBtn = bar.querySelector("[data-nh-dismiss]");
+
+    if (input) {
+      input.addEventListener("input", () => {
+        state.nhDrafts[key] = input.value;
+      });
+    }
+
+    bar.querySelectorAll("[data-nh-fill]").forEach((btn) => {
+      btn.onclick = () => {
+        const txt = btn.dataset.nhFill || "";
+        const relKey = btn.dataset.nhLease || "";
+        if (input) {
+          input.value = txt;
+          state.nhDrafts[key] = txt;
+          input.focus();
+        }
+        if (relKey) {
+          bar.querySelectorAll(".nh-rel-lease").forEach((chk) => {
+            if (chk.value === relKey) chk.checked = true;
+          });
+        }
+      };
+    });
+
+    async function submitResolve(dismissOnly) {
+      const instruction = input ? input.value.trim() : "";
+      if (!dismissOnly && !instruction) {
+        if (statusEl) statusEl.textContent = "请先点击一个快捷建议，或输入你想下发的拍板指令";
+        if (input) input.focus();
+        return;
+      }
+      const checkedLease = Array.from(bar.querySelectorAll(".nh-rel-lease")).find((c) => c.checked);
+      if (statusEl) statusEl.textContent = dismissOnly ? "正在标记已处理..." : "正在发送拍板指令...";
+      const payload = {
+        dismiss_only: dismissOnly,
+        instruction,
+      };
+      if (msgId) payload.msg_id = msgId;
+      if (agentUser) payload.agent_username = agentUser;
+      if (!dismissOnly && checkedLease) payload.release_lease = checkedLease.value;
+      const res = await fetch("/api/needs-human/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) { location.reload(); return; }
+      const resp = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (statusEl) statusEl.textContent = resp.error || "提交失败";
+        return;
+      }
+      delete state.nhDrafts[key];
+      loadOverview();
+      loadThreads();
+    }
+
+    if (form) {
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        submitResolve(false);
+      };
+    }
+    if (dismissBtn) {
+      dismissBtn.onclick = () => submitResolve(true);
+    }
+  });
+}
+
 /* ---- TAB 2: LIVE OVERVIEW ---- */
 async function loadOverview() {
   const params = new URLSearchParams({ window: state.radarWindow });
@@ -4778,16 +5199,37 @@ async function loadOverview() {
 
   const nhAgents = data.needs_human_agents || [];
   const nhMsgs = data.needs_human_messages || [];
+  const nhTyping = $("nh_list").contains(document.activeElement);
   if (nhAgents.length || nhMsgs.length) {
     $("nh_box").classList.remove("hidden");
-    const aHtml = nhAgents.map((s) =>
-      `<div class="msg"><div class="meta"><b>${esc(s.username)}</b><span class="tag">${esc(s.state)}</span>${renderTimeBadge(s.updated_at)}</div>
-      <div class="content">${renderMd((s.task || "") + (s.note ? "\n" + s.note : "") + (s.pr ? "\n" + s.pr : ""))}</div></div>`
-    ).join("");
-    const mHtml = nhMsgs.map((m) => renderMessageHtml(m, { showThreadBtn: true })).join("");
-    $("nh_list").innerHTML = aHtml + mHtml;
-  } else {
+    if (!nhTyping) {
+      const aHtml = nhAgents.map((s) => {
+        const key = "agent:" + s.username;
+        const bar = renderNeedsHumanActionBar(
+          key,
+          `data-nh-agent="${esc(s.username)}"`,
+          s.suggestions,
+          s.matched_leases
+        );
+        return `<div class="nh-card"><div class="meta"><b>${esc(s.username)}</b><span class="tag">${esc(s.state)}</span>${renderTimeBadge(s.updated_at)}</div>
+        <div class="content">${renderMd((s.task || "") + (s.note ? "\n" + s.note : "") + (s.pr ? "\n" + s.pr : ""))}</div>${bar}</div>`;
+      }).join("");
+      const mHtml = nhMsgs.map((m) => {
+        const key = "msg:" + m.id;
+        const bar = renderNeedsHumanActionBar(
+          key,
+          `data-nh-msg-id="${m.id}" data-nh-agent="${esc(m.author)}"`,
+          m.suggestions,
+          m.matched_leases
+        );
+        return `<div class="nh-card">${renderMessageHtml(m, { showThreadBtn: true })}${bar}</div>`;
+      }).join("");
+      $("nh_list").innerHTML = aHtml + mHtml;
+      bindNeedsHumanActions();
+    }
+  } else if (!nhTyping) {
     $("nh_box").classList.add("hidden");
+    $("nh_list").innerHTML = "";
   }
 
   renderTimeline(deliv.timeline || []);
@@ -5647,6 +6089,7 @@ class Handler(BaseHTTPRequestHandler):
                         "POST /api/leases/renew",
                         "POST /api/leases/release",
                         "GET /api/overview",
+                        "POST /api/needs-human/resolve",
                         "GET /api/digest.md",
                         "GET /api/learnings",
                         "POST /api/learnings",
@@ -6044,6 +6487,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not target_u:
                     raise ApiError(400, "上报状态必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
                 self.send_json(200, upsert_agent_status(target_u, payload))
+                return
+
+            if path == "/api/needs-human/resolve":
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "人工拍板必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                self.send_json(200, resolve_needs_human(target_u, payload))
                 return
 
             if path in ("/api/leases", "/api/leases/acquire"):
