@@ -1897,9 +1897,10 @@ def list_threads(params):
         else:
             raise ApiError(400, "status 必须是 all、active、attention 或以下之一: %s" % ", ".join(VALID_THREAD_STATES))
     elif not include_closed and not query and not (raw_tk and raw_tk.strip()):
-        # Default: show only active in-flight threads (hide merged/done/closed and >12h silent non-blocked threads).
+        # Default: show active in-flight threads (hide merged/closed, quiet done threads, and >12h silent non-blocked threads).
+        # If a 'done' thread receives newer replies after its done timestamp and is active within 12h, keep it visible.
         default_active_filter = True
-        clauses.append("COALESCE(ts.status, 'open') NOT IN ('done', 'merged', 'closed')")
+        clauses.append("COALESCE(ts.status, 'open') NOT IN ('merged', 'closed')")
         stale_cutoff_iso = (
             datetime.now(TZ) - timedelta(hours=THREAD_STALE_ARCHIVE_HOURS)
         ).isoformat(timespec="seconds")
@@ -1917,7 +1918,10 @@ def list_threads(params):
     if only_replied:
         having_parts.append("COUNT(DISTINCT m.id) > 1")
     if default_active_filter and stale_cutoff_iso:
-        having_parts.append("(MAX(m.created_at) >= ? OR COALESCE(ts.status, 'open') IN ('blocked', 'changes_requested'))")
+        having_parts.append(
+            "(((COALESCE(ts.status, 'open') != 'done' OR MAX(m.created_at) > COALESCE(ts.updated_at, '')) AND MAX(m.created_at) >= ?) "
+            "OR COALESCE(ts.status, 'open') IN ('blocked', 'changes_requested'))"
+        )
         having_args.append(stale_cutoff_iso)
     having = (" HAVING " + " AND ".join(having_parts)) if having_parts else ""
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -5215,7 +5219,22 @@ function render(messages, appendOlder) {
 
 async function renderGroupedThreads(threads) {
   if (!threads.length) {
-    $("messages").innerHTML = '<div class="empty">还没有留言</div>';
+    if (!state.threadStatusFilter) {
+      $("messages").innerHTML = `<div class="empty">当前没有活跃小主题（已合入/已完工/超过 12h 沉寂的历史主题默认隐藏）<div style="margin-top:10px;"><button class="pill-btn" id="empty_show_closed_btn" type="button">显示已归档</button></div></div>`;
+      const btn = $("empty_show_closed_btn");
+      if (btn) {
+        btn.addEventListener("click", () => {
+          state.threadStatusFilter = "all";
+          document.querySelectorAll("[data-tstatus]").forEach((b) => {
+            b.classList.toggle("active", b.dataset.tstatus === "all");
+          });
+          $("toggle_closed_btn").classList.add("active");
+          loadMessages(false);
+        });
+      }
+    } else {
+      $("messages").innerHTML = '<div class="empty">当前筛选条件下没有小主题</div>';
+    }
     return;
   }
   for (const t of threads) {
