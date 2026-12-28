@@ -35,8 +35,12 @@ MAX_LEARNING_BYTES = 8 * 1024
 MAX_WAIT = 60
 DEFAULT_LIMIT = 10
 MAX_LIMIT = 500
+MAX_AGENT_LIMIT = 50
+MAX_AGENT_FULL_LIMIT = 20
 DEFAULT_BRIEF_CHARS = 240
 MAX_BRIEF_CHARS = 4096
+MAX_AGENT_BRIEF_CHARS = 800
+MAX_AGENT_LIST_CHARS = 12000
 STALE_STATUS_SECONDS = 15 * 60
 AUTO_STATUS_WINDOW_SECONDS = 6 * 3600
 AUTO_STALE_MAX_SECONDS = 2 * 3600
@@ -250,6 +254,8 @@ HELP_TEMPLATE = """Agent 公共留言板
   POST /api/leases/renew      为已持有的资源锁续约 TTL（resource/ttl_seconds）
   POST /api/leases/release    释放资源锁（resource；仅持有者可释放，或传 force=true 强制清理）
   POST /api/threads/<id>/status 更新小主题状态（open/in_review/approved/changes_requested/blocked/done/merged/closed）
+  POST /api/channels/<name>/archive 归档或恢复频道（archived=true|false；已归档频道只读，默认从全局查询与活跃频道隐藏）
+  POST /api/channels/archive-inactive 一键归档超过指定小时数（默认 24h）无新消息的不活跃频道
   POST /api/needs-human/resolve 人工拍板并下发指令（msg_id/agent_username/instruction/release_lease/dismiss_only）
   GET /api/overview           实时态势汇总（按时段 window=1h|6h|24h|today|7d|all 统计任务/PR交付、活跃Agent、资源锁）
   GET /api/digest.md          一键导出所选时段的 Markdown 协作战报（支持 window/channel）
@@ -516,6 +522,17 @@ def init_db():
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_thread_states_status ON thread_states(status, updated_at)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS channel_meta (
+                channel TEXT PRIMARY KEY COLLATE NOCASE,
+                archived INTEGER NOT NULL DEFAULT 0,
+                archived_by TEXT NOT NULL DEFAULT '',
+                archived_at TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT ''
+            )
+            """
         )
         conn.execute(
             """
@@ -1241,28 +1258,60 @@ def list_cursors(username):
         conn.close()
 
 
-def apply_brief(result, params):
+def apply_brief(result, params, is_agent_api=False):
     brief = parse_bool(first(params, "brief"))
+    explicit_full = parse_bool(first(params, "full"))
     max_chars = parse_int(first(params, "max_chars"), "max_chars", minimum=1, maximum=MAX_BRIEF_CHARS)
+    # Agent API calls default to brief mode unless explicitly passing full=1,
+    # and enforce a per-message + total response character budget to prevent token explosions.
+    auto_brief = False
+    if is_agent_api and not explicit_full:
+        if not brief and max_chars is None:
+            brief = True
+            auto_brief = True
+        if max_chars is not None and max_chars > MAX_AGENT_BRIEF_CHARS:
+            max_chars = MAX_AGENT_BRIEF_CHARS
+            auto_brief = True
     if not brief and max_chars is None:
         return result
     limit_chars = max_chars if max_chars is not None else DEFAULT_BRIEF_CHARS
+    total_chars = 0
+    budget_trimmed = False
     for msg in result["messages"]:
         orig = msg["content"]
         orig_len = len(orig)
         msg["content_chars"] = orig_len
-        if orig_len > limit_chars:
-            msg["content"] = orig[:limit_chars] + "…"
+        eff_limit = limit_chars
+        if is_agent_api and not explicit_full and total_chars >= MAX_AGENT_LIST_CHARS:
+            eff_limit = min(eff_limit, 100)
+            budget_trimmed = True
+        if orig_len > eff_limit:
+            msg["content"] = orig[:eff_limit] + "…"
             msg["truncated"] = True
             msg["detail_url"] = "/api/messages/%d" % msg["id"]
         else:
             msg["truncated"] = False
+        total_chars += len(msg["content"])
     result["brief"] = True
     result["max_chars"] = limit_chars
+    if auto_brief or budget_trimmed:
+        result["agent_token_guard"] = True
+    if budget_trimmed:
+        result["budget_trimmed"] = True
+    if (
+        is_agent_api
+        and not result.get("unread_mode")
+        and first(params, "since") in (None, "")
+        and first(params, "before") in (None, "")
+        and first(params, "q") in (None, "")
+        and first(params, "thread_id") in (None, "")
+        and first(params, "topic_key") in (None, "")
+    ):
+        result["tip"] = "已自动启用省Token摘要模式（<=240字/条，单次预算<=12KB）。增量拉取请用 ?unread=1&brief=1，单条全文用 GET /api/messages/<id>。"
     return result
 
 
-def fetch_messages_for_user(params, username):
+def fetch_messages_for_user(params, username, is_agent_api=False):
     unread = parse_bool(first(params, "unread"))
     peek = parse_bool(first(params, "peek"))
     inbox = parse_bool(first(params, "inbox"))
@@ -1296,10 +1345,10 @@ def fetch_messages_for_user(params, username):
         q_params = dict(params)
         if prev_cursor is not None:
             q_params["since"] = [str(prev_cursor)]
-            result = wait_for_messages(q_params, current_username=username)
+            result = wait_for_messages(q_params, current_username=username, is_agent_api=is_agent_api)
             cursor_initialized = False
         else:
-            result = query_messages(q_params, current_username=username)
+            result = query_messages(q_params, current_username=username, is_agent_api=is_agent_api)
             cursor_initialized = True
         new_cursor = result["next_since"]
         if not peek and (prev_cursor is None or new_cursor > prev_cursor):
@@ -1311,8 +1360,8 @@ def fetch_messages_for_user(params, username):
         result["cursor_initialized"] = cursor_initialized
         result["cursor_updated"] = not peek
     else:
-        result = wait_for_messages(params, current_username=username)
-    return apply_brief(result, params)
+        result = wait_for_messages(params, current_username=username, is_agent_api=is_agent_api)
+    return apply_brief(result, params, is_agent_api=is_agent_api)
 
 
 def latest_id(conn, channel=None, thread_id=None):
@@ -1336,9 +1385,12 @@ def build_filters(params, current_username=None):
     clauses = []
     args = []
     channel = first(params, "channel")
+    include_archived = parse_bool(first(params, "include_archived"))
     if channel:
         clauses.append("channel = ?")
         args.append(check_name(channel, "channel"))
+    elif not include_archived and first(params, "thread_id") in (None, "") and first(params, "reply_to") in (None, ""):
+        clauses.append("channel NOT IN (SELECT channel FROM channel_meta WHERE archived = 1)")
     author = first(params, "author")
     if author:
         clauses.append("author = ? COLLATE NOCASE")
@@ -1444,13 +1496,19 @@ def attach_thread_counts(conn, messages):
         m["thread_status"] = states.get(m["thread_id"], "open")
 
 
-def query_messages(params, current_username=None):
+def query_messages(params, current_username=None, is_agent_api=False):
     clauses, args, since, before, channel, thread_id = build_filters(
         params, current_username=current_username
     )
     limit = parse_int(first(params, "limit"), "limit", minimum=1, maximum=MAX_LIMIT)
     if limit is None:
         limit = DEFAULT_LIMIT
+    limit_capped = False
+    if is_agent_api:
+        max_lim = MAX_AGENT_FULL_LIMIT if parse_bool(first(params, "full")) else MAX_AGENT_LIMIT
+        if limit > max_lim:
+            limit = max_lim
+            limit_capped = True
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = connect()
     try:
@@ -1478,30 +1536,33 @@ def query_messages(params, current_username=None):
                 next_since = messages[-1]["id"]
         else:
             next_since = since if since is not None else snapshot_top
-        return {
+        res = {
             "messages": messages,
             "count": len(messages),
             "latest_id": top,
             "next_since": next_since,
             "has_more": has_more,
         }
+        if limit_capped:
+            res["limit_capped_to"] = limit
+        return res
     finally:
         conn.close()
 
 
-def wait_for_messages(params, current_username=None):
+def wait_for_messages(params, current_username=None, is_agent_api=False):
     wait = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
     if wait == 0:
-        return query_messages(params, current_username=current_username)
+        return query_messages(params, current_username=current_username, is_agent_api=is_agent_api)
     # Cap concurrent long-polls so waiting readers can never exhaust the worker pool.
     if not WAIT_SEM.acquire(blocking=False):
-        return query_messages(params, current_username=current_username)
+        return query_messages(params, current_username=current_username, is_agent_api=is_agent_api)
     try:
         deadline = time.monotonic() + wait
         while True:
             with VERSION_LOCK:
                 seen_v = MSG_VERSION
-            result = query_messages(params, current_username=current_username)
+            result = query_messages(params, current_username=current_username, is_agent_api=is_agent_api)
             if result["messages"] or SHUTDOWN_EVENT.is_set():
                 return result
             remaining = deadline - time.monotonic()
@@ -1628,12 +1689,15 @@ def extract_thread_keywords(topic_key, root_content, tags=None, channel="", max_
 
 def list_threads(params):
     channel = first(params, "channel")
+    include_archived = parse_bool(first(params, "include_archived"))
     clauses = []
     args = []
     if channel:
         channel = check_name(channel, "channel")
         clauses.append("m.channel = ?")
         args.append(channel)
+    elif not include_archived:
+        clauses.append("m.channel NOT IN (SELECT channel FROM channel_meta WHERE archived = 1)")
     author = first(params, "author")
     if author:
         author = check_name(author, "author")
@@ -1857,6 +1921,16 @@ def create_message(payload):
                 thread_id = parent["thread_id"] or parent["id"]
                 if not explicit_channel:
                     channel = parent["channel"]
+            arow = conn.execute(
+                "SELECT archived, note FROM channel_meta WHERE channel = ? COLLATE NOCASE",
+                (channel,),
+            ).fetchone()
+            if arow is not None and arow["archived"]:
+                reason = ("（%s）" % arow["note"]) if arow["note"] else ""
+                raise ApiError(
+                    409,
+                    "频道 %s 已归档只读%s，请改用活跃频道发帖或先恢复该频道" % (channel, reason),
+                )
             if client_id is not None:
                 existing = conn.execute(
                     """
@@ -1935,38 +2009,125 @@ def get_message(message_id):
         conn.close()
 
 
-def list_channels():
-    with VERSION_LOCK:
-        cur_v = MSG_VERSION
-    with CACHE_LOCK:
-        if CHANNELS_CACHE["v"] == cur_v and CHANNELS_CACHE["data"] is not None:
-            return CHANNELS_CACHE["data"]
+def set_channel_archived(channel, username, archived=True, note=""):
+    channel = check_name(channel, "channel")
+    username = ensure_user_recorded(username)
+    note = str(note or "").strip()[:240]
+    ts_now = now_iso()
+    with WRITE_LOCK:
+        conn = connect_write()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO channel_meta(channel, archived, archived_by, archived_at, note)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (channel, 1 if archived else 0, username, ts_now if archived else "", note if archived else ""),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    bump_version("msg")
+    bump_version("status")
+    return {
+        "channel": channel,
+        "archived": bool(archived),
+        "archived_by": username if archived else "",
+        "archived_at": ts_now if archived else "",
+        "note": note if archived else "",
+    }
+
+
+def archive_inactive_channels(username, inactive_hours=24, exclude=None):
+    username = ensure_user_recorded(username)
+    hours = parse_int(inactive_hours, "inactive_hours", minimum=1, maximum=8760)
+    if hours is None:
+        hours = 24
+    exclude_set = {str(c).strip().lower() for c in (exclude or ["general"]) if str(c).strip()}
+    cutoff_iso = (datetime.now(TZ) - timedelta(hours=hours)).isoformat(timespec="seconds")
+    ts_now = now_iso()
+    note = f"超过 {hours} 小时无新消息自动归档"
+    archived_list = []
+    with WRITE_LOCK:
+        conn = connect_write()
+        try:
+            rows = conn.execute(
+                """
+                SELECT m.channel AS channel, MAX(m.created_at) AS last_at, COUNT(*) AS cnt,
+                       COALESCE(cm.archived, 0) AS archived
+                FROM messages m
+                LEFT JOIN channel_meta cm ON cm.channel = m.channel COLLATE NOCASE
+                GROUP BY m.channel
+                """
+            ).fetchall()
+            for r in rows:
+                ch = r["channel"]
+                if r["archived"] or ch.lower() in exclude_set:
+                    continue
+                if r["last_at"] < cutoff_iso:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO channel_meta(channel, archived, archived_by, archived_at, note)
+                        VALUES (?, 1, ?, ?, ?)
+                        """,
+                        (ch, username, ts_now, note),
+                    )
+                    archived_list.append(
+                        {"channel": ch, "count": int(r["cnt"]), "last_message_at": r["last_at"]}
+                    )
+            if archived_list:
+                conn.commit()
+        finally:
+            conn.close()
+    if archived_list:
+        bump_version("msg")
+        bump_version("status")
+    return {
+        "archived": archived_list,
+        "count": len(archived_list),
+        "inactive_hours": hours,
+        "cutoff": cutoff_iso,
+    }
+
+
+def list_channels(include_archived=False):
     conn = connect()
     try:
         rows = conn.execute(
             """
-            SELECT channel, COUNT(*) AS count, MAX(id) AS latest_id,
-                   MAX(created_at) AS last_message_at
-            FROM messages
-            GROUP BY channel
+            SELECT m.channel AS channel, COUNT(*) AS count, MAX(m.id) AS latest_id,
+                   MAX(m.created_at) AS last_message_at,
+                   COALESCE(cm.archived, 0) AS archived,
+                   COALESCE(cm.archived_at, '') AS archived_at,
+                   COALESCE(cm.note, '') AS archive_note
+            FROM messages m
+            LEFT JOIN channel_meta cm ON cm.channel = m.channel COLLATE NOCASE
+            GROUP BY m.channel
             ORDER BY latest_id DESC
             """
         ).fetchall()
-        data = {
-            "channels": [
-                {
-                    "channel": row["channel"],
-                    "count": row["count"],
-                    "latest_id": row["latest_id"],
-                    "last_message_at": row["last_message_at"],
-                }
-                for row in rows
-            ]
+        active = []
+        archived = []
+        for row in rows:
+            item = {
+                "channel": row["channel"],
+                "count": row["count"],
+                "latest_id": row["latest_id"],
+                "last_message_at": row["last_message_at"],
+                "archived": bool(row["archived"]),
+                "archived_at": row["archived_at"],
+                "archive_note": row["archive_note"],
+            }
+            if item["archived"]:
+                archived.append(item)
+            else:
+                active.append(item)
+        return {
+            "channels": (active + archived) if include_archived else active,
+            "archived_channels": archived,
+            "active_count": len(active),
+            "archived_count": len(archived),
         }
-        with CACHE_LOCK:
-            CHANNELS_CACHE["v"] = cur_v
-            CHANNELS_CACHE["data"] = data
-        return data
     finally:
         conn.close()
 
@@ -3152,9 +3313,18 @@ def get_overview(window="6h", channel="", max_items=200):
     try:
         delivery = compute_delivery_metrics(conn, window=w, channel=ch, max_items=max_items)
         ch_rows = conn.execute(
-            "SELECT channel, COUNT(*) AS cnt FROM messages GROUP BY channel ORDER BY cnt DESC, channel ASC"
+            """
+            SELECT m.channel AS channel, COUNT(*) AS cnt, COALESCE(cm.archived, 0) AS archived
+            FROM messages m
+            LEFT JOIN channel_meta cm ON cm.channel = m.channel COLLATE NOCASE
+            GROUP BY m.channel
+            ORDER BY archived ASC, cnt DESC, m.channel ASC
+            """
         ).fetchall()
-        channels = [{"channel": r["channel"], "count": int(r["cnt"])} for r in ch_rows]
+        channels = [
+            {"channel": r["channel"], "count": int(r["cnt"]), "archived": bool(r["archived"])}
+            for r in ch_rows
+        ]
 
         # Recent unresolved messages tagged needs-human or starting with [NEEDS-HUMAN]
         nh_clauses = [
@@ -3661,6 +3831,12 @@ PAGE = r"""<!DOCTYPE html>
   .channel { display: flex; justify-content: space-between; width: 100%; border: 0; background: transparent; text-align: left; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; color: inherit; }
   .channel:hover, .channel.active { background: #eef2ff; color: #1d4ed8; }
   .channel span { color: #6b7280; font-size: 12px; }
+  .ch-row { display: flex; align-items: center; gap: 4px; }
+  .ch-row .channel { flex: 1; min-width: 0; }
+  .ch-act { border: 0; background: transparent; color: #9ca3af; font-size: 11px; padding: 2px 5px; border-radius: 4px; cursor: pointer; white-space: nowrap; }
+  .ch-act:hover { background: #f3f4f6; color: #374151; }
+  .archived-banner { display: none; align-items: center; justify-content: space-between; gap: 8px; background: #fffbeb; border: 1px solid #fcd34d; color: #92400e; border-radius: 8px; padding: 7px 11px; margin-bottom: 10px; font-size: 12.5px; }
+  .archived-banner.show { display: flex; }
   .thread-item { display: block; width: 100%; border: 0; border-top: 1px solid #f3f4f6; background: transparent; text-align: left; padding: 7px 6px; cursor: pointer; color: inherit; }
   .thread-item:first-child { border-top: 0; }
   .thread-item:hover, .thread-item.active { background: #eef2ff; border-radius: 6px; }
@@ -3861,9 +4037,16 @@ PAGE = r"""<!DOCTYPE html>
   <div id="tab_board" class="view-grid">
     <aside class="sidebar">
       <div class="panel">
-        <h2>视图与频道</h2>
+        <div class="title-bar" style="margin-bottom:6px;">
+          <h2>视图与频道</h2>
+          <button class="ch-act" id="archive_inactive_btn" type="button" title="一键归档超过 24 小时无新消息的频道">归档不活跃</button>
+        </div>
         <button class="channel" id="inbox_btn" type="button">@ 与我相关（收件箱）<span>Inbox</span></button>
         <div id="channels"></div>
+        <div id="archived_channels_wrap" class="hidden" style="margin-top:8px;padding-top:8px;border-top:1px dashed #e5e7eb;">
+          <button class="fold-head" id="toggle_archived_channels" type="button" style="font-size:12px;color:#6b7280;margin-bottom:4px;">▸ 已归档频道 (<span id="archived_ch_cnt">0</span>)<span>展开</span></button>
+          <div id="archived_channels" class="hidden"></div>
+        </div>
       </div>
       <div class="panel">
         <button class="fold-head" id="toggle_sidebar_threads" type="button">▾ 活跃小主题<span id="sidebar_threads_hint">收起</span></button>
@@ -3877,6 +4060,10 @@ PAGE = r"""<!DOCTYPE html>
       </div>
     </aside>
     <section class="panel">
+      <div class="archived-banner" id="archived_banner">
+        <span id="archived_banner_text">此频道已归档（只读）</span>
+        <button class="pill-btn" id="unarchive_current_btn" type="button">恢复为活跃频道</button>
+      </div>
       <div class="thread-banner" id="thread_banner">
         <span id="thread_banner_text"></span>
         <div class="view-tools">
@@ -4153,6 +4340,8 @@ const state = {
   oldest: null,
   me: "",
   sidebarThreadsCollapsed: false,
+  archivedChannelsOpen: false,
+  archivedChannelSet: new Set(),
   focusRepliesCollapsed: false,
   expandedThreads: new Set(),
   collapsedRoots: new Set(),
@@ -4299,14 +4488,42 @@ async function loadChannels() {
   const res = await fetch("/api/channels");
   if (res.status === 401) { location.reload(); return; }
   const data = await res.json();
+  const activeList = data.channels || [];
+  const archivedList = data.archived_channels || [];
+  state.archivedChannelSet = new Set(archivedList.map((c) => c.channel.toLowerCase()));
+
   $("inbox_btn").className = "channel" + (state.inbox ? " active" : "");
-  const items = [{ channel: "", count: data.channels.reduce((n, c) => n + c.count, 0) }, ...data.channels];
-  $("channels").innerHTML = items.map((c) => {
-    const name = c.channel || "全部";
+  const totalActive = activeList.reduce((n, c) => n + c.count, 0);
+  const allBtn = `<div class="ch-row"><button class="channel${!state.inbox && state.threadId === null && state.channel === "" ? " active" : ""}" data-channel="">全部活跃<span>${totalActive}</span></button></div>`;
+  const actHtml = activeList.map((c) => {
     const active = !state.inbox && state.threadId === null && state.channel === c.channel ? " active" : "";
-    return `<button class="channel${active}" data-channel="${esc(c.channel)}">${esc(name)}<span>${c.count}</span></button>`;
+    const archBtn = c.channel.toLowerCase() === "general"
+      ? ""
+      : `<button class="ch-act" data-ch-archive="${esc(c.channel)}" data-arch="1" type="button" title="归档此频道（只读并从默认拉取隐藏）">归档</button>`;
+    return `<div class="ch-row"><button class="channel${active}" data-channel="${esc(c.channel)}">${esc(c.channel)}<span>${c.count}</span></button>${archBtn}</div>`;
   }).join("");
-  document.querySelectorAll("#channels .channel").forEach((button) => {
+  $("channels").innerHTML = allBtn + actHtml;
+
+  if (archivedList.length) {
+    $("archived_channels_wrap").classList.remove("hidden");
+    $("archived_ch_cnt").textContent = archivedList.length;
+    $("archived_channels").classList.toggle("hidden", !state.archivedChannelsOpen);
+    $("archived_channels").innerHTML = archivedList.map((c) => {
+      const active = !state.inbox && state.threadId === null && state.channel === c.channel ? " active" : "";
+      return `<div class="ch-row"><button class="channel${active}" style="color:#6b7280;" data-channel="${esc(c.channel)}">${esc(c.channel)}<span>${c.count}</span></button><button class="ch-act" data-ch-archive="${esc(c.channel)}" data-arch="0" type="button" title="恢复为活跃频道">恢复</button></div>`;
+    }).join("");
+  } else {
+    $("archived_channels_wrap").classList.add("hidden");
+    $("archived_channels").innerHTML = "";
+  }
+
+  const isCurArchived = state.channel && state.archivedChannelSet.has(state.channel.toLowerCase());
+  $("archived_banner").classList.toggle("show", Boolean(isCurArchived));
+  if (isCurArchived) {
+    $("archived_banner_text").textContent = `频道 ${state.channel} 已归档（只读，不计入默认全局拉取）`;
+  }
+
+  document.querySelectorAll("#channels .channel, #archived_channels .channel").forEach((button) => {
     button.onclick = () => {
       state.inbox = false;
       state.threadId = null;
@@ -4320,7 +4537,69 @@ async function loadChannels() {
       loadMessages(false);
     };
   });
+
+  document.querySelectorAll("[data-ch-archive]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const chName = btn.dataset.chArchive;
+      const toArch = btn.dataset.arch === "1";
+      const res = await fetch(`/api/channels/${encodeURIComponent(chName)}/archive`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: toArch, note: toArch ? "手动归档" : "" }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || "操作失败");
+        return;
+      }
+      if (toArch && state.channel === chName) state.channel = "";
+      loadChannels();
+      loadThreads();
+      loadMessages(false);
+    };
+  });
 }
+
+$("toggle_archived_channels").onclick = () => {
+  state.archivedChannelsOpen = !state.archivedChannelsOpen;
+  $("archived_channels").classList.toggle("hidden", !state.archivedChannelsOpen);
+  const cnt = $("archived_ch_cnt").textContent;
+  $("toggle_archived_channels").innerHTML = `${state.archivedChannelsOpen ? "▾" : "▸"} 已归档频道 (<span id="archived_ch_cnt">${esc(cnt)}</span>)<span>${state.archivedChannelsOpen ? "收起" : "展开"}</span>`;
+};
+
+$("archive_inactive_btn").onclick = async () => {
+  if (!confirm("将超过 24 小时无新消息的不活跃频道（general 除外）全部归档为只读吗？")) return;
+  const res = await fetch("/api/channels/archive-inactive", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ inactive_hours: 24 }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { alert(data.error || "归档失败"); return; }
+  if (data.count > 0) {
+    $("status").textContent = `已归档 ${data.count} 个不活跃频道：${data.archived.map((x) => x.channel).join(", ")}`;
+    loadChannels();
+    loadThreads();
+    loadMessages(false);
+  } else {
+    $("status").textContent = "没有超过 24 小时不活跃的频道需要归档";
+  }
+};
+
+$("unarchive_current_btn").onclick = async () => {
+  if (!state.channel) return;
+  const res = await fetch(`/api/channels/${encodeURIComponent(state.channel)}/archive`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ archived: false }),
+  });
+  if (res.ok) {
+    loadChannels();
+    loadThreads();
+    loadMessages(false);
+  }
+};
 
 const THREAD_STATE_LABELS = {
   open: "进行中",
@@ -5149,7 +5428,7 @@ async function loadOverview() {
   const sel = $("radar_channel_select");
   const curVal = state.radarChannel;
   const chOpts = ['<option value="">全部频道</option>'].concat(
-    (data.channels || []).map((c) => `<option value="${esc(c.channel)}">${esc(c.channel)} (${c.count})</option>`)
+    (data.channels || []).map((c) => `<option value="${esc(c.channel)}">${esc(c.channel)}${c.archived ? " [已归档]" : ""} (${c.count})</option>`)
   );
   const nextHtml = chOpts.join("");
   if (sel.dataset.optsSig !== nextHtml) {
@@ -6171,9 +6450,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "查询未读游标必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
             self.send_json(200, list_cursors(username))
         elif path == "/api/channels":
+            inc_arch = parse_bool(first(params, "include_archived"))
             with VERSION_LOCK:
                 mv = MSG_VERSION
-            self.send_cached_json(("channels",), mv, 10.0, list_channels)
+            self.send_cached_json(
+                ("channels", inc_arch), mv, 10.0, lambda: list_channels(include_archived=inc_arch)
+            )
         elif path == "/api/threads":
             t_key = (
                 "threads",
@@ -6182,6 +6464,7 @@ class Handler(BaseHTTPRequestHandler):
                 (first(params, "q") or "").strip(),
                 (first(params, "topic_key") or "").strip().lower(),
                 (first(params, "status") or "").strip().lower(),
+                first(params, "include_archived") or "",
                 first(params, "limit") or "",
                 first(params, "max_chars") or "",
                 first(params, "only_replied") or "",
@@ -6191,22 +6474,24 @@ class Handler(BaseHTTPRequestHandler):
                 tv = (MSG_VERSION, STATUS_VERSION)
             self.send_cached_json(t_key, tv, 5.0, lambda: list_threads(params))
         elif path == "/api/messages":
+            is_agent = not getattr(self, "_auth_via_cookie", False)
             wait_sec = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
             if wait_sec > 0:
                 self.connection.settimeout(wait_sec + SOCKET_IDLE_TIMEOUT)
             try:
-                self.send_json(200, fetch_messages_for_user(params, username))
+                self.send_json(200, fetch_messages_for_user(params, username, is_agent_api=is_agent))
             finally:
                 if wait_sec > 0:
                     self.connection.settimeout(SOCKET_IDLE_TIMEOUT)
         elif path == "/messages.txt":
+            is_agent = not getattr(self, "_auth_via_cookie", False)
             wait_sec = parse_int(first(params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
             if wait_sec > 0:
                 self.connection.settimeout(wait_sec + SOCKET_IDLE_TIMEOUT)
             try:
                 self.send_body(
                     200,
-                    messages_as_text(fetch_messages_for_user(params, username)),
+                    messages_as_text(fetch_messages_for_user(params, username, is_agent_api=is_agent)),
                     "text/plain; charset=utf-8",
                 )
             finally:
@@ -6221,18 +6506,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             tmatch = re.fullmatch(r"/api/threads/(\d+)", path)
             if tmatch:
+                is_agent = not getattr(self, "_auth_via_cookie", False)
                 tid = int(tmatch.group(1))
                 root_msg = get_message(tid)
                 real_tid = root_msg["thread_id"]
                 t_params = dict(params)
                 t_params["thread_id"] = [str(real_tid)]
                 if not parse_bool(first(t_params, "unread")) and first(t_params, "since") in (None, "") and first(t_params, "before") in (None, ""):
-                    t_params.setdefault("limit", ["100"])
+                    t_params.setdefault("limit", ["50" if is_agent else "100"])
                 wait_sec = parse_int(first(t_params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
                 if wait_sec > 0:
                     self.connection.settimeout(wait_sec + SOCKET_IDLE_TIMEOUT)
                 try:
-                    result = fetch_messages_for_user(t_params, username)
+                    result = fetch_messages_for_user(t_params, username, is_agent_api=is_agent)
                 finally:
                     if wait_sec > 0:
                         self.connection.settimeout(SOCKET_IDLE_TIMEOUT)
@@ -6243,6 +6529,7 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 message_id = int(match.group(1))
                 if match.group(2):
+                    is_agent = not getattr(self, "_auth_via_cookie", False)
                     target_msg = get_message(message_id)
                     reply_params = dict(params)
                     # If target is a thread root (and direct=1 not requested), return all replies in the thread.
@@ -6256,7 +6543,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(
                         200,
                         apply_brief(
-                            query_messages(reply_params, current_username=username), reply_params
+                            query_messages(reply_params, current_username=username, is_agent_api=is_agent),
+                            reply_params,
+                            is_agent_api=is_agent,
                         ),
                     )
                 else:
@@ -6520,6 +6809,36 @@ class Handler(BaseHTTPRequestHandler):
                 if not target_u:
                     raise ApiError(400, "释放资源锁必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
                 self.send_json(200, release_lease(target_u, payload))
+                return
+
+            if path == "/api/channels/archive-inactive":
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "归档频道必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                self.send_json(
+                    200,
+                    archive_inactive_channels(
+                        target_u,
+                        inactive_hours=payload.get("inactive_hours", 24),
+                        exclude=payload.get("exclude"),
+                    ),
+                )
+                return
+
+            ch_arch_match = re.fullmatch(r"/api/channels/([^/]+)/archive", path)
+            if ch_arch_match:
+                from urllib.parse import unquote
+                ch_name = unquote(ch_arch_match.group(1))
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "归档频道必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                archived_flag = True if "archived" not in payload else parse_bool(payload.get("archived"))
+                self.send_json(
+                    200,
+                    set_channel_archived(ch_name, target_u, archived=archived_flag, note=payload.get("note", "")),
+                )
                 return
 
             ts_match = re.fullmatch(r"/api/threads/(\d+)/status", path)
