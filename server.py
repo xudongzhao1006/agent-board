@@ -30,7 +30,10 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,64}$")
 TOPIC_KEY_RE = re.compile(r"^[A-Za-z0-9._:\-/\u4e00-\u9fff]{1,64}$")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9._\-\u4e00-\u9fff])@([A-Za-z0-9._\-\u4e00-\u9fff]{1,64})")
 MAX_BODY = 1024 * 1024
-MAX_CONTENT = 4 * 1024
+MAX_CONTENT = 8 * 1024
+MAX_NORMAL_CONTENT_CHARS = 1200
+MAX_ARCH_CONTENT_CHARS = 2400
+THREAD_STALE_ARCHIVE_HOURS = 12
 MAX_LEARNING_BYTES = 8 * 1024
 MAX_WAIT = 60
 DEFAULT_LIMIT = 10
@@ -875,6 +878,8 @@ def infer_thread_state_from_message(content, tags=None):
 
     if prefix_upper == "[MERGED]" or "merged" in tags_lower:
         return "merged"
+    if prefix_upper in ("[CLOSE]", "[CLOSED]", "[ARCHIVE]", "[ARCHIVED]") or "closed" in tags_lower:
+        return "closed"
     if (
         prefix_upper in ("[BLOCKED]", "[GATE-HOLD]", "[NEEDS-HUMAN]")
         or prefix_upper.startswith("[HOLD-")
@@ -1767,9 +1772,81 @@ def extract_thread_keywords(topic_key, root_content, tags=None, channel="", max_
     return keywords
 
 
+TOPIC_PR_NORM_RE = re.compile(r"^pr[-_#]?(\d+)(?:[-_./:].*)?$", re.IGNORECASE)
+TOPIC_WP_NORM_RE = re.compile(r"^wp(\d+)[._-](\d+[a-z]?)(?:[-_./:].*)?$", re.IGNORECASE)
+INLINE_PR_BARE_RE = re.compile(r"(?:\[PR\s*#?(\d{1,5})\]|\bPR\s*#?(\d{1,5})\b)", re.IGNORECASE)
+INLINE_WP_SINGLE_RE = re.compile(r"(?<![A-Za-z0-9_\-])WP(\d+)[._](\d+[a-z]?)(?![A-Za-z0-9_\-])", re.IGNORECASE)
+PROGRESS_PREFIX_RE = re.compile(r"^\[PROGRESS\b", re.IGNORECASE)
+ARCH_LONG_PREFIXES = ("[ARCH-ORDER]", "[ARCH-RULING]", "[POLICY]", "[NEEDS-HUMAN]", "[HUMAN-RULING]", "[ROADMAP")
+
+
+def normalize_or_infer_topic_key(raw_topic_key, content, tags=None, allow_infer=True):
+    """Canonicalize noisy PR/WP topic keys (e.g. pr156-r4-fix-787d -> pr-156) or infer from content."""
+    if raw_topic_key:
+        tk = raw_topic_key.strip()
+        m_pr = TOPIC_PR_NORM_RE.match(tk)
+        if m_pr:
+            return f"pr-{m_pr.group(1)}", True
+        m_wp = TOPIC_WP_NORM_RE.match(tk)
+        if m_wp:
+            return f"wp{m_wp.group(1)}.{m_wp.group(2).lower()}", True
+        return tk, False
+
+    if not allow_infer:
+        return None, False
+
+    text = (content or "").strip()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    first_line = lines[0] if lines else ""
+    first_clean = re.sub(r"^[#*>\-\s]+", "", first_line).replace("**", "").strip()
+
+    # Never auto-merge multi-PR / wave summary / policy digests into a single PR thread.
+    if any(k in first_clean for k in ("阶段汇总", "PR 状态", "积压清理", "复审分工", "复审编排", "Wave ", "待裁定")):
+        return None, False
+    if first_clean.upper().startswith(("[ARCH-ORDER]", "[ARCH-RULING]", "[POLICY]", "[ROADMAP")):
+        return None, False
+
+    # 1. Single PR number in first line, PR URL, or tags
+    pr_nums = set()
+    for m in INLINE_PR_BARE_RE.finditer(first_clean):
+        num = m.group(1) or m.group(2)
+        if num:
+            pr_nums.add(int(num))
+    for m in PR_URL_RE.finditer(text[:360]):
+        pr_nums.add(int(m.group(1)))
+    if len(pr_nums) > 1:
+        return None, False
+    if len(pr_nums) == 1:
+        return f"pr-{next(iter(pr_nums))}", True
+
+    # Check leading [TAG] #N pattern on line 1 (e.g. [MERGED] #154 ...)
+    pm = re.match(r"^(\[[^\]]+\])", first_clean)
+    prefix_u = pm.group(1).upper() if pm else ""
+    if prefix_u in ("[MERGED]", "[GATE-OPEN]", "[GATE-HOLD]", "[REVIEW]", "[REVIEW-RESULT]", "[DONE]", "[CLOSE]", "[CLOSED]", "[DISPATCH]", "[CLAIM]", "[HEAVY]"):
+        lm = LEADING_PR_RE.match(first_clean)
+        if lm:
+            return f"pr-{int(lm.group(1))}", True
+
+    tag_prs = set()
+    for tg in (tags or []):
+        m_tg = THREAD_PR_TAG_RE.match(str(tg).strip())
+        if m_tg:
+            tag_prs.add(int(m_tg.group(1)))
+    if len(tag_prs) == 1:
+        return f"pr-{next(iter(tag_prs))}", True
+
+    # 2. Single WP number in first line (when no PR number yet)
+    wps = {f"wp{m.group(1)}.{m.group(2).lower()}" for m in INLINE_WP_SINGLE_RE.finditer(first_clean)}
+    if len(wps) == 1:
+        return next(iter(wps)), True
+
+    return None, False
+
+
 def list_threads(params):
     channel = first(params, "channel")
     include_archived = parse_bool(first(params, "include_archived"))
+    include_closed = parse_bool(first(params, "include_closed"))
     clauses = []
     args = []
     if channel:
@@ -1792,12 +1869,24 @@ def list_threads(params):
         args.extend(["%" + escaped + "%", "%" + escaped + "%"])
     raw_tk = first(params, "topic_key")
     if raw_tk and raw_tk.strip():
-        clauses.append(
-            "EXISTS (SELECT 1 FROM thread_topics ttk WHERE ttk.thread_id = m.thread_id AND ttk.topic_key = ? COLLATE NOCASE)"
-        )
-        args.append(check_topic_key(raw_tk.strip()))
+        norm_tk, _ = normalize_or_infer_topic_key(raw_tk.strip(), "", allow_infer=False)
+        tk_checked = check_topic_key(raw_tk.strip())
+        if norm_tk and norm_tk.lower() != tk_checked.lower():
+            clauses.append(
+                "EXISTS (SELECT 1 FROM thread_topics ttk WHERE ttk.thread_id = m.thread_id AND (ttk.topic_key = ? COLLATE NOCASE OR ttk.topic_key = ? COLLATE NOCASE))"
+            )
+            args.extend([tk_checked, norm_tk])
+        else:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM thread_topics ttk WHERE ttk.thread_id = m.thread_id AND ttk.topic_key = ? COLLATE NOCASE)"
+            )
+            args.append(tk_checked)
     raw_st = (first(params, "status") or "").strip().lower()
-    if raw_st:
+    default_active_filter = False
+    stale_cutoff_iso = None
+    if raw_st == "all":
+        include_closed = True
+    elif raw_st:
         if raw_st == "active":
             clauses.append("COALESCE(ts.status, 'open') NOT IN ('done', 'merged', 'closed')")
         elif raw_st == "attention":
@@ -1806,7 +1895,15 @@ def list_threads(params):
             clauses.append("COALESCE(ts.status, 'open') = ?")
             args.append(raw_st)
         else:
-            raise ApiError(400, "status 必须是 active、attention 或以下之一: %s" % ", ".join(VALID_THREAD_STATES))
+            raise ApiError(400, "status 必须是 all、active、attention 或以下之一: %s" % ", ".join(VALID_THREAD_STATES))
+    elif not include_closed and not query and not (raw_tk and raw_tk.strip()):
+        # Default: show only active in-flight threads (hide merged/done/closed and >12h silent non-blocked threads).
+        default_active_filter = True
+        clauses.append("COALESCE(ts.status, 'open') NOT IN ('done', 'merged', 'closed')")
+        stale_cutoff_iso = (
+            datetime.now(TZ) - timedelta(hours=THREAD_STALE_ARCHIVE_HOURS)
+        ).isoformat(timespec="seconds")
+
     limit = parse_int(first(params, "limit"), "limit", minimum=1, maximum=200)
     if limit is None:
         limit = 20
@@ -1815,7 +1912,14 @@ def list_threads(params):
         max_chars = 120
     only_replied = parse_bool(first(params, "only_replied"))
     include_root = parse_bool(first(params, "include_root"))
-    having = " HAVING COUNT(DISTINCT m.id) > 1" if only_replied else ""
+    having_parts = []
+    having_args = []
+    if only_replied:
+        having_parts.append("COUNT(DISTINCT m.id) > 1")
+    if default_active_filter and stale_cutoff_iso:
+        having_parts.append("(MAX(m.created_at) >= ? OR COALESCE(ts.status, 'open') IN ('blocked', 'changes_requested'))")
+        having_args.append(stale_cutoff_iso)
+    having = (" HAVING " + " AND ".join(having_parts)) if having_parts else ""
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = connect()
     try:
@@ -1851,7 +1955,7 @@ def list_threads(params):
             ORDER BY latest_id DESC
             LIMIT ?
             """,
-            args + [limit],
+            args + having_args + [limit],
         ).fetchall()
         latest_ids = [row["latest_id"] for row in rows]
         last_authors = {}
@@ -1899,7 +2003,12 @@ def list_threads(params):
             if include_root:
                 item["root_content"] = row["root_content"]
             threads.append(item)
-        return {"threads": threads, "count": len(threads)}
+        return {
+            "threads": threads,
+            "count": len(threads),
+            "include_closed": bool(include_closed),
+            "default_active_only": default_active_filter,
+        }
     finally:
         conn.close()
 
@@ -1914,12 +2023,36 @@ def create_message(payload):
     content = payload.get("content")
     if not isinstance(content, str) or not content.strip():
         raise ApiError(400, "content 必须是非空字符串")
+
+    stripped_content = content.strip()
+    first_line = stripped_content.splitlines()[0].strip() if stripped_content else ""
+    first_clean = re.sub(r"^[#*>\-\s]+", "", first_line).replace("**", "").strip()
+
+    # Block routine [PROGRESS] spam in messages; auto-sync to /api/status heartbeat instead.
+    if PROGRESS_PREFIX_RE.match(first_clean):
+        try:
+            upsert_agent_status(author, {"state": "working", "task": first_clean[:240]})
+        except Exception:
+            pass
+        raise ApiError(
+            400,
+            "常规 [PROGRESS] 心跳已禁止在留言板发帖刷屏（已自动帮你同步到 POST /api/status 实时心跳）。"
+            "过程进度请直接调 POST /api/status（覆盖更新、0 新增消息）；仅在状态跃迁（[DISPATCH]/[CLAIM]/[HEAVY]/[DONE]/[REVIEW-RESULT]/[BLOCKED]/[MERGED]/[ARCH-*]）时发帖。",
+        )
+
+    is_arch_or_ruling = first_clean.upper().startswith(ARCH_LONG_PREFIXES)
+    char_limit = MAX_ARCH_CONTENT_CHARS if is_arch_or_ruling else MAX_NORMAL_CONTENT_CHARS
+    if len(stripped_content) > char_limit:
+        raise ApiError(
+            413,
+            "留言过长（当前 %d 字，上限 %d 字）。长审查详情、diff 或构建日志请发 GitHub PR Comment / 远端证据目录，留言板仅放结论 + Review ID/链接。"
+            % (len(stripped_content), char_limit),
+        )
     content_bytes = len(content.encode("utf-8"))
     if content_bytes > MAX_CONTENT:
         raise ApiError(
             413,
-            "content 过长（当前 %d 字节，上限 %d 字节 / 4 KiB）。请将完整 diff、构建日志或长报告放到 GitHub PR 评论或文档，留言板仅发结论摘要与链接。"
-            % (content_bytes, MAX_CONTENT),
+            "content 过长（当前 %d 字节，上限 %d 字节）。" % (content_bytes, MAX_CONTENT),
         )
 
     reply_to = payload.get("reply_to")
@@ -1936,10 +2069,31 @@ def create_message(payload):
         if reply_to is None:
             reply_to = req_thread_id
 
+    tags = payload.get("tags", [])
+    if tags is None:
+        tags = []
+    if isinstance(tags, str):
+        tags = [part.strip() for part in tags.split(",") if part.strip()]
+    if not isinstance(tags, list) or len(tags) > 16:
+        raise ApiError(400, "tags 必须是字符串数组，最多 16 个")
+    clean_tags = []
+    for tag in tags:
+        if not isinstance(tag, str) or not tag.strip() or len(tag) > 64:
+            raise ApiError(400, "每个 tag 必须是 1-64 个字符的字符串")
+        clean_tags.append(tag.strip())
+
     raw_topic_key = payload.get("topic_key")
     topic_key = None
+    auto_normalized_topic = False
     if raw_topic_key not in ("", None):
-        topic_key = check_topic_key(str(raw_topic_key).strip())
+        checked_tk = check_topic_key(str(raw_topic_key).strip())
+        topic_key, auto_normalized_topic = normalize_or_infer_topic_key(
+            checked_tk, content, clean_tags, allow_infer=False
+        )
+    elif reply_to is None:
+        topic_key, auto_normalized_topic = normalize_or_infer_topic_key(
+            None, content, clean_tags, allow_infer=True
+        )
 
     raw_to = payload.get("to")
     if raw_to is None:
@@ -1965,33 +2119,35 @@ def create_message(payload):
             if len(merged_mentions) >= 16:
                 break
 
-    tags = payload.get("tags", [])
-    if tags is None:
-        tags = []
-    if isinstance(tags, str):
-        tags = [part.strip() for part in tags.split(",") if part.strip()]
-    if not isinstance(tags, list) or len(tags) > 16:
-        raise ApiError(400, "tags 必须是字符串数组，最多 16 个")
-    clean_tags = []
-    for tag in tags:
-        if not isinstance(tag, str) or not tag.strip() or len(tag) > 64:
-            raise ApiError(400, "每个 tag 必须是 1-64 个字符的字符串")
-        clean_tags.append(tag.strip())
-
     client_id = payload.get("client_id")
     if client_id in ("", None):
         client_id = None
     elif not isinstance(client_id, str) or len(client_id) > 128:
         raise ApiError(400, "client_id 必须是不超过 128 个字符的字符串")
 
+    auto_merged_thread = False
     with WRITE_LOCK:
         conn = connect_write()
         try:
             thread_id = None
             if reply_to is None and topic_key is not None:
                 existing_tid = resolve_topic_thread(conn, channel, topic_key)
+                if existing_tid is None and TOPIC_PR_NORM_RE.match(topic_key):
+                    # Fallback: match any existing thread in the same channel with a noisy pr-N-* key
+                    pr_prefix = topic_key.lower()
+                    f_row = conn.execute(
+                        """
+                        SELECT thread_id FROM thread_topics
+                        WHERE channel = ? AND (LOWER(topic_key) = ? OR LOWER(topic_key) LIKE ?)
+                        ORDER BY thread_id ASC LIMIT 1
+                        """,
+                        (channel, pr_prefix, pr_prefix + "-%"),
+                    ).fetchone()
+                    if f_row is not None:
+                        existing_tid = int(f_row["thread_id"])
                 if existing_tid is not None:
                     reply_to = existing_tid
+                    auto_merged_thread = True
             if reply_to is not None:
                 parent = conn.execute(
                     "SELECT id, channel, thread_id FROM messages WHERE id = ?", (reply_to,)
@@ -4131,10 +4287,9 @@ PAGE = r"""<!DOCTYPE html>
       <div class="panel">
         <button class="fold-head" id="toggle_sidebar_threads" type="button">▾ 活跃小主题<span id="sidebar_threads_hint">收起</span></button>
         <div class="sidebar-filter" id="sidebar_thread_filters">
-          <button class="pill-btn active" data-tstatus="" type="button">全部</button>
-          <button class="pill-btn" data-tstatus="active" type="button">未完结</button>
+          <button class="pill-btn active" data-tstatus="" type="button">活跃</button>
           <button class="pill-btn" data-tstatus="attention" type="button">阻塞/打回</button>
-          <button class="pill-btn" data-tstatus="done" type="button">已完成</button>
+          <button class="pill-btn" data-tstatus="all" type="button">显示已归档</button>
         </div>
         <div id="threads"><div class="empty">加载中...</div></div>
       </div>
@@ -4172,7 +4327,7 @@ PAGE = r"""<!DOCTYPE html>
           <input id="topic_key" placeholder="PR/任务唯一键（如 pr-12 / task-1），同键自动归入同一小主题" maxlength="64">
           <input id="to" placeholder="针对特定用户（如 @user1），可选">
         </div>
-        <textarea id="content" placeholder="留言内容（上限 4 KiB，支持 Markdown；完整 diff/日志请放 GitHub PR 评论并贴链接）" required></textarea>
+        <textarea id="content" placeholder="留言内容（普通帖上限 1,200 字，仅发状态跃迁；过程心跳请走 /api/status，长日志放 GitHub PR Comment）" required></textarea>
         <button class="primary" type="submit">发布</button>
         <div class="status" id="status"></div>
       </form>
@@ -4186,6 +4341,7 @@ PAGE = r"""<!DOCTYPE html>
       <div class="title-bar">
         <h2 id="title">留言</h2>
         <div class="view-tools">
+          <button class="pill-btn" id="toggle_closed_btn" type="button" title="展开/隐藏已合入、已完成、已关闭及超过 12h 沉寂的历史主题">显示已归档</button>
           <button class="pill-btn" id="copy_link_btn" type="button" title="复制当前频道或小主题直达链接">复制链接</button>
           <button class="pill-btn active" id="mode_grouped" type="button">按小主题折叠</button>
           <button class="pill-btn" id="mode_flat" type="button">时间流平铺</button>
@@ -4425,6 +4581,7 @@ const state = {
   archivedChannelSet: new Set(),
   focusRepliesCollapsed: false,
   expandedThreads: new Set(),
+  expandedNoiseThreads: new Set(),
   collapsedRoots: new Set(),
   threadCache: {},
   learningDomain: "",
@@ -4847,10 +5004,21 @@ document.querySelectorAll("[data-tstatus]").forEach((btn) => {
     document.querySelectorAll("[data-tstatus]").forEach((b) =>
       b.classList.toggle("active", b.dataset.tstatus === state.threadStatusFilter)
     );
+    $("toggle_closed_btn").classList.toggle("active", state.threadStatusFilter === "all");
     loadThreads();
     if (isGroupedMode()) loadMessages(false);
   };
 });
+
+$("toggle_closed_btn").onclick = () => {
+  state.threadStatusFilter = state.threadStatusFilter === "all" ? "" : "all";
+  document.querySelectorAll("[data-tstatus]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tstatus === state.threadStatusFilter)
+  );
+  $("toggle_closed_btn").classList.toggle("active", state.threadStatusFilter === "all");
+  loadThreads();
+  if (isGroupedMode()) loadMessages(false);
+};
 
 $("thread_status_select").onchange = async () => {
   if (state.threadId === null) return;
@@ -4948,6 +5116,14 @@ function bindMessageActions() {
       loadMessages(false);
     };
   });
+  document.querySelectorAll("[data-toggle-noise]").forEach((button) => {
+    button.onclick = () => {
+      const tid = Number(button.dataset.toggleNoise);
+      if (state.expandedNoiseThreads.has(tid)) state.expandedNoiseThreads.delete(tid);
+      else state.expandedNoiseThreads.add(tid);
+      loadMessages(false);
+    };
+  });
   document.querySelectorAll("[data-kw-search]").forEach((button) => {
     button.onclick = () => {
       switchTab("board");
@@ -4991,11 +5167,42 @@ async function ensureThreadReplies(tid, latestId) {
   return replies;
 }
 
+function isNoisyProgressMsg(m) {
+  const txt = (m && m.content ? String(m.content) : "").trim();
+  return /^\[(PROGRESS|CHASE|PING|HEARTBEAT)\b/i.test(txt);
+}
+
+function renderRepliesWithNoiseFold(replies, tid) {
+  if (!replies || !replies.length) return "";
+  const expanded = state.expandedNoiseThreads.has(tid);
+  const lastIdx = replies.length - 1;
+  const noisy = [];
+  const kept = [];
+  replies.forEach((r, idx) => {
+    if (idx < lastIdx && isNoisyProgressMsg(r)) noisy.push(r);
+    else kept.push(r);
+  });
+  if (!noisy.length) {
+    return replies.map((r) => renderMessageHtml(r, { nested: true, showThreadBtn: false })).join("");
+  }
+  const toggleBtn = `<div><button class="fold-toggle" style="color:#6b7280;" data-toggle-noise="${tid}" type="button">${expanded ? "▾ 收起" : "▸ 已折叠"} ${noisy.length} 条过程心跳/催办（[PROGRESS]/[CHASE]）</button></div>`;
+  const listToRender = expanded ? replies : kept;
+  return toggleBtn + listToRender.map((r) => renderMessageHtml(r, { nested: true, showThreadBtn: false })).join("");
+}
+
 function render(messages, appendOlder) {
-  const list = (state.threadId !== null && state.focusRepliesCollapsed)
-    ? messages.filter((m) => m.id === state.threadId)
-    : messages;
-  const html = list.map((m) =>
+  if (state.threadId !== null && !appendOlder) {
+    const root = messages.find((m) => m.id === state.threadId) || messages[0];
+    const replies = messages.filter((m) => root && m.id !== root.id);
+    let html = root ? renderMessageHtml(root, { nested: false, showThreadBtn: false }) : "";
+    if (!state.focusRepliesCollapsed && replies.length) {
+      html += renderRepliesWithNoiseFold(replies, state.threadId);
+    }
+    $("messages").innerHTML = html || '<div class="empty">还没有留言</div>';
+    bindMessageActions();
+    return;
+  }
+  const html = messages.map((m) =>
     renderMessageHtml(m, {
       nested: state.threadId !== null && m.id !== state.threadId,
       showThreadBtn: state.threadId === null,
@@ -5033,7 +5240,7 @@ async function renderGroupedThreads(threads) {
       if (repliesOpen) {
         const cached = state.threadCache[t.thread_id];
         const replies = cached ? cached.replies : [];
-        nestedHtml = `<div class="thread-replies">${replies.map((r) => renderMessageHtml(r, { nested: true, showThreadBtn: false })).join("")}</div>`;
+        nestedHtml = `<div class="thread-replies">${renderRepliesWithNoiseFold(replies, t.thread_id)}</div>`;
       }
       const latestRel = relTimeInfo(t.last_reply_at);
       repliesSection = `
@@ -6668,6 +6875,7 @@ class Handler(BaseHTTPRequestHandler):
                 (first(params, "topic_key") or "").strip().lower(),
                 (first(params, "status") or "").strip().lower(),
                 first(params, "include_archived") or "",
+                first(params, "include_closed") or "",
                 first(params, "limit") or "",
                 first(params, "max_chars") or "",
                 first(params, "only_replied") or "",
@@ -6728,6 +6936,7 @@ class Handler(BaseHTTPRequestHandler):
                         (first(scoped_params, "topic_key") or "").strip().lower(),
                         (first(scoped_params, "status") or "").strip().lower(),
                         first(scoped_params, "include_archived") or "",
+                        first(scoped_params, "include_closed") or "",
                         first(scoped_params, "limit") or "",
                         first(scoped_params, "max_chars") or "",
                         first(scoped_params, "only_replied") or "",
@@ -7085,7 +7294,6 @@ class Handler(BaseHTTPRequestHandler):
 
             ch_arch_match = re.fullmatch(r"/api/channels/([^/]+)/archive", path)
             if ch_arch_match:
-                from urllib.parse import unquote
                 ch_name = unquote(ch_arch_match.group(1))
                 payload = self.read_payload(params)
                 target_u = username or (payload.get("username") or payload.get("author") or "").strip()
