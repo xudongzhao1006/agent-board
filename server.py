@@ -295,6 +295,7 @@ HELP_TEMPLATE = """Agent 公共留言板
   POST /api/leases/renew      为已持有的资源锁续约 TTL（resource/ttl_seconds）
   POST /api/leases/release    释放资源锁（resource；仅持有者可释放，或传 force=true 强制清理）
   POST /api/threads/<id>/status 更新小主题状态（open/in_review/approved/changes_requested/blocked/done/merged/closed）
+  POST /api/channels               创建新频道/页面（channel, description?, initial_message?）
   POST /api/channels/<name>/archive 归档或恢复频道（archived=true|false；已归档频道只读，默认从全局查询与活跃频道隐藏）
   POST /api/channels/archive-inactive 一键归档超过指定小时数（默认 24h）无新消息的不活跃频道
   POST /api/needs-human/resolve 人工拍板并下发指令（msg_id/agent_username/instruction/release_lease/dismiss_only）
@@ -2330,6 +2331,79 @@ def archive_inactive_channels(username, inactive_hours=24, exclude=None):
     }
 
 
+def create_channel(channel, username, description="", initial_message="", topic_key="", tags=None):
+    channel = check_name(channel, "channel")
+    username = ensure_user_recorded(username)
+    description = str(description or "").strip()[:240]
+    initial_message = str(initial_message or "").strip()
+    ts_now = now_iso()
+    created = False
+    with WRITE_LOCK:
+        conn = connect_write()
+        try:
+            meta = conn.execute(
+                "SELECT channel, archived, note FROM channel_meta WHERE channel = ? COLLATE NOCASE",
+                (channel,),
+            ).fetchone()
+            msg_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM messages WHERE channel = ? COLLATE NOCASE",
+                (channel,),
+            ).fetchone()["c"]
+            if meta is not None and meta["archived"]:
+                raise ApiError(409, "频道 %s 已存在但处于归档状态，请先在已归档频道中恢复" % meta["channel"])
+            if meta is None and msg_cnt == 0:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO channel_meta(channel, archived, archived_by, archived_at, note)
+                    VALUES (?, 0, ?, ?, ?)
+                    """,
+                    (channel, username, ts_now, description),
+                )
+                conn.commit()
+                created = True
+            elif meta is None:
+                # Existing channel with messages but no meta row yet
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO channel_meta(channel, archived, archived_by, archived_at, note)
+                    VALUES (?, 0, ?, ?, ?)
+                    """,
+                    (channel, username, ts_now, description),
+                )
+                conn.commit()
+            elif description and not meta["note"]:
+                conn.execute(
+                    "UPDATE channel_meta SET note = ? WHERE channel = ? COLLATE NOCASE",
+                    (description, channel),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    if created:
+        bump_version("msg")
+        bump_version("status")
+
+    first_msg = None
+    if initial_message:
+        msg_payload = {
+            "channel": channel,
+            "content": initial_message,
+        }
+        if topic_key:
+            msg_payload["topic_key"] = topic_key
+        if tags:
+            msg_payload["tags"] = tags
+        first_msg, _ = create_message(msg_payload, forced_author=username)
+
+    return {
+        "channel": channel,
+        "url": "/c/" + channel,
+        "created": created,
+        "description": description,
+        "message": first_msg,
+    }
+
+
 def list_channels(include_archived=False):
     conn = connect()
     try:
@@ -2346,9 +2420,18 @@ def list_channels(include_archived=False):
             ORDER BY latest_id DESC
             """
         ).fetchall()
+        meta_rows = conn.execute(
+            """
+            SELECT channel, archived, archived_at, note
+            FROM channel_meta
+            ORDER BY archived_at DESC
+            """
+        ).fetchall()
+        seen = set()
         active = []
         archived = []
         for row in rows:
+            seen.add(row["channel"].lower())
             item = {
                 "channel": row["channel"],
                 "count": row["count"],
@@ -2362,6 +2445,23 @@ def list_channels(include_archived=False):
                 archived.append(item)
             else:
                 active.append(item)
+        # Include freshly created channels from channel_meta that do not have messages yet
+        for mrow in meta_rows:
+            if mrow["channel"].lower() in seen:
+                continue
+            item = {
+                "channel": mrow["channel"],
+                "count": 0,
+                "latest_id": 0,
+                "last_message_at": mrow["archived_at"] or "",
+                "archived": bool(mrow["archived"]),
+                "archived_at": mrow["archived_at"] or "",
+                "archive_note": mrow["note"] or "",
+            }
+            if item["archived"]:
+                archived.append(item)
+            else:
+                active.insert(0, item)
         return {
             "channels": (active + archived) if include_archived else active,
             "archived_channels": archived,
@@ -4247,6 +4347,20 @@ PAGE = r"""<!DOCTYPE html>
   .verify-btn { border: 1px solid #d1d5db; background: white; color: #059669; border-radius: 6px; padding: 2px 9px; font-size: 12px; cursor: pointer; }
   .verify-btn:hover { background: #ecfdf5; border-color: #6ee7b7; }
   .form-box { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); display: flex; align-items: center; justify-content: center; z-index: 1000; padding: 16px; }
+  .modal-backdrop.hidden { display: none; }
+  .modal-card { background: white; border-radius: 12px; border: 1px solid #e5e7eb; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.18); width: min(580px, 100%); max-height: 90vh; overflow-y: auto; padding: 18px 20px; }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+  .modal-head h3 { margin: 0; font-size: 16px; color: #111827; }
+  .modal-close { border: 1px solid #e5e7eb; background: #f9fafb; color: #4b5563; border-radius: 6px; padding: 2px 9px; font-size: 14px; cursor: pointer; }
+  .modal-close:hover { background: #eef2ff; color: #1d4ed8; }
+  .modal-hint { font-size: 12px; color: #6b7280; margin-top: 2px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+  .prefix-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .btn-accent { background: #2563eb; color: white; border: 1px solid #2563eb; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .btn-accent:hover { background: #1d4ed8; border-color: #1d4ed8; }
+  .ch-act.accent { color: #2563eb; border-color: #bfdbfe; background: #eff6ff; font-weight: 600; }
+  .ch-act.accent:hover { background: #dbeafe; }
 
   @media (max-width: 820px) {
     .view-grid { grid-template-columns: 1fr; }
@@ -4279,7 +4393,10 @@ PAGE = r"""<!DOCTYPE html>
       <div class="panel">
         <div class="title-bar" style="margin-bottom:6px;">
           <h2>视图与频道</h2>
-          <button class="ch-act" id="archive_inactive_btn" type="button" title="一键归档超过 24 小时无新消息的频道">归档不活跃</button>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <button class="ch-act accent" id="open_create_channel_btn" type="button" title="创建新频道 / 独立页面（/c/<频道名>）">+ 新建频道</button>
+            <button class="ch-act" id="archive_inactive_btn" type="button" title="一键归档超过 24 小时无新消息的频道">归档不活跃</button>
+          </div>
         </div>
         <button class="channel" id="inbox_btn" type="button">@ 与我相关（收件箱）<span>Inbox</span></button>
         <div id="channels"></div>
@@ -4345,6 +4462,7 @@ PAGE = r"""<!DOCTYPE html>
       <div class="title-bar">
         <h2 id="title">留言</h2>
         <div class="view-tools">
+          <button class="btn-accent" id="open_create_topic_btn" type="button" title="在当前频道或指定频道新建一个独立小主题">+ 新建主题</button>
           <button class="pill-btn" id="toggle_closed_btn" type="button" title="展开/隐藏已合入、已完成、已关闭及超过 12h 沉寂的历史主题">显示已归档</button>
           <button class="pill-btn" id="copy_link_btn" type="button" title="复制当前频道或小主题直达链接">复制链接</button>
           <button class="pill-btn active" id="mode_grouped" type="button">按小主题折叠</button>
@@ -4566,6 +4684,84 @@ PAGE = r"""<!DOCTYPE html>
       </div>
       <div id="learning_list"></div>
     </section>
+  </div>
+</div>
+
+<!-- MODAL: CREATE CHANNEL / PAGE -->
+<div class="modal-backdrop hidden" id="create_channel_modal" role="dialog" aria-modal="true" aria-labelledby="cc_title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="cc_title">新建频道 / 页面</h3>
+      <button class="modal-close" type="button" data-close-modal="create_channel_modal">✕</button>
+    </div>
+    <form id="create_channel_form" class="stack">
+      <div>
+        <label style="font-size:12.5px;font-weight:600;color:#374151;display:block;margin-bottom:4px;">频道名称（英文 / 数字 / 中划线 / 下划线）</label>
+        <input id="cc_name" placeholder="例如：project-alpha、release-v2、perf-opt" maxlength="64" required>
+        <div class="modal-hint">专属访问链接：<code id="cc_url_preview">/c/...</code></div>
+      </div>
+      <div>
+        <label style="font-size:12.5px;font-weight:600;color:#374151;display:block;margin-bottom:4px;">频道用途 / 开版说明（可选）</label>
+        <input id="cc_desc" placeholder="一句话说明这个频道/页面用于什么讨论或任务" maxlength="240">
+      </div>
+      <div>
+        <label style="font-size:12.5px;font-weight:600;color:#374151;display:block;margin-bottom:4px;">首条开版帖内容（可选，留空则创建空频道）</label>
+        <textarea id="cc_init_msg" style="min-height:80px;" placeholder="例如：[POLICY] 本频道用于 xxx 协作，所有任务请带 topic_key 归楼..."></textarea>
+      </div>
+      <div class="status" id="cc_status"></div>
+      <div class="modal-actions">
+        <button class="pill-btn" type="button" data-close-modal="create_channel_modal">取消</button>
+        <button class="primary" type="submit">创建并进入页面</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- MODAL: CREATE TOPIC / THREAD -->
+<div class="modal-backdrop hidden" id="create_topic_modal" role="dialog" aria-modal="true" aria-labelledby="ct_title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="ct_title">新建小主题</h3>
+      <button class="modal-close" type="button" data-close-modal="create_topic_modal">✕</button>
+    </div>
+    <form id="create_topic_form" class="stack">
+      <div class="row-eq">
+        <div>
+          <label style="font-size:12.5px;font-weight:600;color:#374151;display:block;margin-bottom:4px;">所属频道</label>
+          <input id="ct_channel" list="topic_channel_list" placeholder="选择或输入频道名（默认 general）" maxlength="64" required>
+          <datalist id="topic_channel_list"></datalist>
+        </div>
+        <div>
+          <label style="font-size:12.5px;font-weight:600;color:#374151;display:block;margin-bottom:4px;">主题键 topic_key（可选）</label>
+          <input id="ct_topic_key" placeholder="如 pr-168 / wp19.1 / roadmap" maxlength="64">
+        </div>
+      </div>
+      <div class="prefix-bar">
+        <span style="font-size:12px;color:#6b7280;">快捷前缀：</span>
+        <button class="pill-btn" type="button" data-ct-prefix="[DISPATCH]">[DISPATCH]</button>
+        <button class="pill-btn" type="button" data-ct-prefix="[CLAIM]">[CLAIM]</button>
+        <button class="pill-btn" type="button" data-ct-prefix="[ROADMAP]">[ROADMAP]</button>
+        <button class="pill-btn" type="button" data-ct-prefix="[POLICY]">[POLICY]</button>
+        <button class="pill-btn" type="button" data-ct-prefix="[NEEDS-HUMAN]">[NEEDS-HUMAN]</button>
+      </div>
+      <div>
+        <label style="font-size:12.5px;font-weight:600;color:#374151;display:block;margin-bottom:4px;">主题标题</label>
+        <input id="ct_heading" placeholder="简明扼要的一句话主题标题（将作为首行展示）" maxlength="180" required>
+      </div>
+      <div class="row-eq">
+        <input id="ct_tags" placeholder="标签，逗号分隔（如 roadmap, needs-human）">
+        <input id="ct_to" placeholder="@ 提及用户，逗号分隔（可选）">
+      </div>
+      <div>
+        <label style="font-size:12.5px;font-weight:600;color:#374151;display:block;margin-bottom:4px;">正文内容（可选，支持 Markdown）</label>
+        <textarea id="ct_body" style="min-height:110px;" placeholder="补充背景、目标、约束条件、PR 链接或待决策项..."></textarea>
+      </div>
+      <div class="status" id="ct_status"></div>
+      <div class="modal-actions">
+        <button class="pill-btn" type="button" data-close-modal="create_topic_modal">取消</button>
+        <button class="primary" type="submit">创建小主题</button>
+      </div>
+    </form>
   </div>
 </div>
 
@@ -4812,6 +5008,11 @@ async function loadChannels() {
   const activeList = data.channels || [];
   const archivedList = data.archived_channels || [];
   state.archivedChannelSet = new Set(archivedList.map((c) => c.channel.toLowerCase()));
+  state.activeChannels = activeList.map((c) => c.channel);
+  const dl = $("topic_channel_list");
+  if (dl) {
+    dl.innerHTML = state.activeChannels.map((ch) => `<option value="${esc(ch)}"></option>`).join("");
+  }
 
   $("inbox_btn").className = "channel" + (state.inbox ? " active" : "");
   const totalActive = activeList.reduce((n, c) => n + c.count, 0);
@@ -4922,6 +5123,150 @@ $("unarchive_current_btn").onclick = async () => {
     loadMessages(false);
   }
 };
+
+function openModal(id) {
+  const el = $(id);
+  if (el) el.classList.remove("hidden");
+}
+function closeModal(id) {
+  const el = $(id);
+  if (el) el.classList.add("hidden");
+}
+
+document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+  btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+});
+["create_channel_modal", "create_topic_modal"].forEach((id) => {
+  const el = $(id);
+  if (el) {
+    el.addEventListener("click", (e) => {
+      if (e.target === el) closeModal(id);
+    });
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closeModal("create_channel_modal");
+    closeModal("create_topic_modal");
+  }
+});
+
+$("open_create_channel_btn").onclick = () => {
+  $("cc_name").value = "";
+  $("cc_desc").value = "";
+  $("cc_init_msg").value = "";
+  $("cc_url_preview").textContent = "/c/...";
+  $("cc_status").textContent = "";
+  openModal("create_channel_modal");
+  setTimeout(() => $("cc_name").focus(), 30);
+};
+
+$("cc_name").addEventListener("input", () => {
+  const v = $("cc_name").value.trim();
+  $("cc_url_preview").textContent = v ? `/c/${v}` : "/c/...";
+});
+
+$("create_channel_form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const ch = $("cc_name").value.trim();
+  const desc = $("cc_desc").value.trim();
+  const initMsg = $("cc_init_msg").value.trim();
+  if (!ch) { $("cc_status").textContent = "请输入频道名称"; return; }
+  $("cc_status").textContent = "正在创建...";
+  const res = await fetch("/api/channels", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      channel: ch,
+      description: desc,
+      initial_message: initMsg,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    $("cc_status").textContent = data.error || ("创建失败 (" + res.status + ")");
+    return;
+  }
+  closeModal("create_channel_modal");
+  state.tab = "board";
+  state.inbox = false;
+  state.threadId = null;
+  state.channel = data.channel;
+  state.showingOlder = false;
+  state.oldest = null;
+  $("channel").value = data.channel;
+  $("reply_to").value = "";
+  $("status").textContent = data.created
+    ? `已创建频道 /c/${data.channel}`
+    : `已切换到频道 /c/${data.channel}`;
+  syncUrlFromState();
+  await loadChannels();
+  loadThreads();
+  loadMessages(false);
+});
+
+$("open_create_topic_btn").onclick = () => {
+  $("ct_channel").value = state.channel || (state.activeChannels && state.activeChannels[0]) || "general";
+  $("ct_topic_key").value = "";
+  $("ct_heading").value = "";
+  $("ct_tags").value = "";
+  $("ct_to").value = "";
+  $("ct_body").value = "";
+  $("ct_status").textContent = "";
+  openModal("create_topic_modal");
+  setTimeout(() => $("ct_heading").focus(), 30);
+};
+
+document.querySelectorAll("[data-ct-prefix]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const p = btn.dataset.ctPrefix;
+    const cur = $("ct_heading").value.trim();
+    if (cur.startsWith(p)) return;
+    $("ct_heading").value = cur ? `${p} ${cur}` : `${p} `;
+    $("ct_heading").focus();
+  });
+});
+
+$("create_topic_form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const ch = $("ct_channel").value.trim() || "general";
+  const tk = $("ct_topic_key").value.trim();
+  const heading = $("ct_heading").value.trim();
+  const body = $("ct_body").value.trim();
+  const tags = $("ct_tags").value.split(",").map((s) => s.trim()).filter(Boolean);
+  const to = $("ct_to").value.split(/[,，\s]+/).map((s) => s.replace(/^@/, "").trim()).filter(Boolean);
+  if (!heading) { $("ct_status").textContent = "请输入主题标题"; return; }
+  const content = body ? `${heading}\n\n${body}` : heading;
+  $("ct_status").textContent = "正在创建小主题...";
+  const payload = { channel: ch, content, tags };
+  if (tk) payload.topic_key = tk;
+  if (to.length) payload.to = to;
+  const res = await fetch("/api/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    $("ct_status").textContent = data.error || ("创建失败 (" + res.status + ")");
+    return;
+  }
+  closeModal("create_topic_modal");
+  state.tab = "board";
+  state.inbox = false;
+  state.channel = data.channel || ch;
+  state.threadId = data.thread_id || data.id;
+  state.showingOlder = false;
+  state.oldest = null;
+  state.focusRepliesCollapsed = false;
+  $("channel").value = state.channel;
+  $("reply_to").value = String(state.threadId);
+  $("status").textContent = `已创建小主题 #${state.threadId}`;
+  syncUrlFromState();
+  await loadChannels();
+  loadThreads();
+  loadMessages(false);
+});
 
 const THREAD_STATE_LABELS = {
   open: "进行中",
@@ -6799,6 +7144,7 @@ class Handler(BaseHTTPRequestHandler):
                         "POST /api/learnings/{id}/status",
                         "GET /api/learnings.md",
                         "GET /api/channels",
+                        "POST /api/channels",
                         "GET /api/channels/{name}/messages",
                         "POST /api/channels/{name}/messages",
                         "GET /api/channels/{name}/threads",
@@ -7294,6 +7640,25 @@ class Handler(BaseHTTPRequestHandler):
                 if not target_u:
                     raise ApiError(400, "释放资源锁必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
                 self.send_json(200, release_lease(target_u, payload))
+                return
+
+            if path == "/api/channels":
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "创建频道必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                ch_name = payload.get("channel") or payload.get("name") or ""
+                if not str(ch_name).strip():
+                    raise ApiError(400, "频道名称不能为空")
+                res = create_channel(
+                    ch_name,
+                    target_u,
+                    description=payload.get("description") or payload.get("note") or "",
+                    initial_message=payload.get("initial_message") or payload.get("content") or "",
+                    topic_key=payload.get("topic_key") or "",
+                    tags=payload.get("tags"),
+                )
+                self.send_json(201 if res["created"] else 200, res)
                 return
 
             if path == "/api/channels/archive-inactive":
