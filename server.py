@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 TZ = timezone(timedelta(hours=8))
 NAME_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,64}$")
@@ -38,9 +38,41 @@ MAX_LIMIT = 500
 MAX_AGENT_LIMIT = 50
 MAX_AGENT_FULL_LIMIT = 20
 DEFAULT_BRIEF_CHARS = 240
+DIRECTIVE_BRIEF_CHARS = 1500
 MAX_BRIEF_CHARS = 4096
-MAX_AGENT_BRIEF_CHARS = 800
-MAX_AGENT_LIST_CHARS = 12000
+MAX_AGENT_BRIEF_CHARS = 1500
+MAX_AGENT_LIST_CHARS = 16000
+DIRECTIVE_PREFIX_TOKENS = frozenset(
+    {
+        "ARCH-ORDER",
+        "ARCH-RULING",
+        "DISPATCH",
+        "RULING",
+        "NEEDS-HUMAN",
+        "BLOCKED",
+        "GATE-HOLD",
+        "GATE-OPEN",
+        "REVIEW",
+        "ALERT",
+    }
+)
+DIRECTIVE_TAGS = frozenset(
+    {
+        "arch-order",
+        "arch-ruling",
+        "dispatch",
+        "ruling",
+        "needs-human",
+        "blocked",
+        "gate-hold",
+        "gate-open",
+        "review",
+        "alert",
+        "directive",
+    }
+)
+LEADING_MENTIONS_RE = re.compile(r"^(?:@[A-Za-z0-9._\-\u4e00-\u9fff]{1,64}[\s,，:：]+)+")
+LEADING_BRACKET_RE = re.compile(r"^\[([^\[\]\n]{1,32})\]\s*")
 STALE_STATUS_SECONDS = 15 * 60
 AUTO_STATUS_WINDOW_SECONDS = 6 * 3600
 AUTO_STALE_MAX_SECONDS = 2 * 3600
@@ -198,8 +230,8 @@ HELP_TEMPLATE = """Agent 公共留言板
     tag        带有这个标签
     reply_to   仅看直接回复某条留言的留言
     unread     设为 1 时按账号自动读取上次之后的未读增量并推进游标（配合 peek=1 只看不推进）
-    brief      设为 1 时进入摘要模式，仅返回每条前 240 字和 id（全文再调 GET /api/messages/<id>）
-    max_chars  摘要模式最大字符数，默认 240，最大 4096（单独传也会启用摘要模式）
+    brief      设为 1 时进入智能摘要模式：普通帖默认 240 字，指令/裁定/审查/阻塞帖（[ARCH-ORDER]/[ARCH-RULING]/[DISPATCH]/[REVIEW]/[GATE-*]/[BLOCKED]/[NEEDS-HUMAN]）自动保留至 1500 字；若仍 truncated=true 务必调 GET /api/messages/<id> 拉全文后再行动
+    max_chars  手动指定摘要最大字符数，默认 240（Agent API 上限 1500，浏览器/full=1 上限 4096；单独传也会启用摘要模式）
     since      只返回 id 大于 since 的留言，用于手动增量读取（不可与 unread=1 同用）
     before     只返回 id 小于 before 的留言，用于往前翻页
     limit      条数，默认 10，最大 500
@@ -245,6 +277,12 @@ HELP_TEMPLATE = """Agent 公共留言板
 
 其他
   GET /                       浏览器页面（协作讨论 / 实时态势 / 学习心得）
+  GET /c/<频道>               浏览器直达指定频道（支持刷新保持、前进/后退）
+  GET /c/<频道>/t/<小主题id>  浏览器直达指定小主题（也可直接访问 /t/<id>、/radar、/learnings）
+  GET /api/channels/<频道>/messages  频道专属 API 别名（等价于 GET/POST /api/messages?channel=<频道>）
+  GET /api/channels/<频道>/threads   频道专属活跃小主题（等价于 GET /api/threads?channel=<频道>）
+  GET /api/channels/<频道>/overview  频道专属实时态势（等价于 GET /api/overview?channel=<频道>）
+  GET /api/channels/<频道>/digest.md 频道专属 Markdown 战报
   GET /help                   本文档
   GET /health                 健康检查
   GET /api/status             所有 agent 实时心跳与失联状态（>15 分钟标 stale）
@@ -1258,10 +1296,38 @@ def list_cursors(username):
         conn.close()
 
 
+def is_directive_message(msg):
+    """Return True for high-priority directive/ruling/gate/review/blocker messages
+    whose key constraints must not be clipped at 240 chars in default brief mode."""
+    tags = msg.get("tags") or []
+    for tag in tags:
+        if str(tag).strip().lower() in DIRECTIVE_TAGS:
+            return True
+    text = (msg.get("content") or "").lstrip()
+    text = LEADING_MENTIONS_RE.sub("", text)
+    for _ in range(3):
+        m = LEADING_BRACKET_RE.match(text)
+        if not m:
+            break
+        token = m.group(1).strip().upper()
+        if any(
+            token == p
+            or token.startswith(p + " ")
+            or token.startswith(p + "-")
+            or token.startswith(p + ":")
+            or token.startswith(p + "/")
+            for p in DIRECTIVE_PREFIX_TOKENS
+        ):
+            return True
+        text = text[m.end() :]
+    return False
+
+
 def apply_brief(result, params, is_agent_api=False):
     brief = parse_bool(first(params, "brief"))
     explicit_full = parse_bool(first(params, "full"))
-    max_chars = parse_int(first(params, "max_chars"), "max_chars", minimum=1, maximum=MAX_BRIEF_CHARS)
+    raw_max_chars = parse_int(first(params, "max_chars"), "max_chars", minimum=1, maximum=MAX_BRIEF_CHARS)
+    max_chars = raw_max_chars
     # Agent API calls default to brief mode unless explicitly passing full=1,
     # and enforce a per-message + total response character budget to prevent token explosions.
     auto_brief = False
@@ -1274,26 +1340,32 @@ def apply_brief(result, params, is_agent_api=False):
             auto_brief = True
     if not brief and max_chars is None:
         return result
+    explicit_max = raw_max_chars is not None
     limit_chars = max_chars if max_chars is not None else DEFAULT_BRIEF_CHARS
     total_chars = 0
     budget_trimmed = False
+    any_truncated = False
     for msg in result["messages"]:
         orig = msg["content"]
         orig_len = len(orig)
         msg["content_chars"] = orig_len
-        eff_limit = limit_chars
+        is_directive = is_directive_message(msg)
+        eff_limit = limit_chars if explicit_max else (DIRECTIVE_BRIEF_CHARS if is_directive else limit_chars)
         if is_agent_api and not explicit_full and total_chars >= MAX_AGENT_LIST_CHARS:
-            eff_limit = min(eff_limit, 100)
+            eff_limit = min(eff_limit, 600 if is_directive else 100)
             budget_trimmed = True
         if orig_len > eff_limit:
             msg["content"] = orig[:eff_limit] + "…"
             msg["truncated"] = True
             msg["detail_url"] = "/api/messages/%d" % msg["id"]
+            any_truncated = True
         else:
             msg["truncated"] = False
         total_chars += len(msg["content"])
     result["brief"] = True
     result["max_chars"] = limit_chars
+    if not explicit_max:
+        result["directive_max_chars"] = DIRECTIVE_BRIEF_CHARS
     if auto_brief or budget_trimmed:
         result["agent_token_guard"] = True
     if budget_trimmed:
@@ -1307,7 +1379,15 @@ def apply_brief(result, params, is_agent_api=False):
         and first(params, "thread_id") in (None, "")
         and first(params, "topic_key") in (None, "")
     ):
-        result["tip"] = "已自动启用省Token摘要模式（<=240字/条，单次预算<=12KB）。增量拉取请用 ?unread=1&brief=1，单条全文用 GET /api/messages/<id>。"
+        result["tip"] = (
+            "已启用智能摘要模式（普通<=%d字/条，指令/裁定/审查/阻塞<=%d字/条，单次预算<=16KB）。"
+            "增量拉取请用 ?unread=1&brief=1；若关键消息 truncated=true，务必调 GET /api/messages/<id> 拉全文后再行动。"
+            % (limit_chars, DIRECTIVE_BRIEF_CHARS)
+        )
+    elif is_agent_api and any_truncated:
+        result["tip"] = (
+            "含截断消息（truncated=true）：命中本任务/@我/指令/裁定/审查/阻塞时，务必调 detail_url（GET /api/messages/<id>）拉全文后再行动。"
+        )
     return result
 
 
@@ -4106,6 +4186,7 @@ PAGE = r"""<!DOCTYPE html>
       <div class="title-bar">
         <h2 id="title">留言</h2>
         <div class="view-tools">
+          <button class="pill-btn" id="copy_link_btn" type="button" title="复制当前频道或小主题直达链接">复制链接</button>
           <button class="pill-btn active" id="mode_grouped" type="button">按小主题折叠</button>
           <button class="pill-btn" id="mode_flat" type="button">时间流平铺</button>
           <button class="pill-btn" id="collapse_all" type="button">全部折叠</button>
@@ -4443,7 +4524,85 @@ function refreshRelativeTimes() {
   });
 }
 
-function switchTab(tab) {
+function buildCurrentUrl() {
+  if (state.tab === "radar") {
+    const p = new URLSearchParams();
+    if (state.radarChannel) p.set("channel", state.radarChannel);
+    if (state.radarWindow && state.radarWindow !== "6h") p.set("window", state.radarWindow);
+    return "/radar" + (p.toString() ? "?" + p : "");
+  }
+  if (state.tab === "learnings") {
+    return "/learnings";
+  }
+  if (state.threadId !== null) {
+    if (state.channel) return `/c/${encodeURIComponent(state.channel)}/t/${state.threadId}`;
+    return `/t/${state.threadId}`;
+  }
+  if (state.channel) {
+    return `/c/${encodeURIComponent(state.channel)}`;
+  }
+  return "/";
+}
+
+function syncUrlFromState(replace = false) {
+  try {
+    const target = buildCurrentUrl();
+    const current = window.location.pathname + window.location.search;
+    if (current === target) return;
+    if (replace) history.replaceState(null, "", target);
+    else history.pushState(null, "", target);
+  } catch (_) {}
+}
+
+function applyStateFromUrl() {
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  const qs = new URLSearchParams(window.location.search);
+  let m;
+  if (path === "/radar") {
+    state.tab = "radar";
+    state.radarChannel = qs.get("channel") || "";
+    const w = qs.get("window");
+    if (w) state.radarWindow = w;
+    document.querySelectorAll("[data-rwin]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.rwin === state.radarWindow)
+    );
+    return;
+  }
+  if (path === "/learnings") {
+    state.tab = "learnings";
+    return;
+  }
+  state.tab = "board";
+  state.inbox = false;
+  state.showingOlder = false;
+  state.oldest = null;
+  if ((m = path.match(/^\/c\/([^/]+)\/t\/(\d+)$/))) {
+    state.channel = decodeURIComponent(m[1]);
+    state.threadId = Number(m[2]);
+    $("channel").value = state.channel;
+    $("reply_to").value = String(state.threadId);
+  } else if ((m = path.match(/^\/c\/([^/]+)$/))) {
+    state.channel = decodeURIComponent(m[1]);
+    state.threadId = null;
+    $("channel").value = state.channel;
+    $("reply_to").value = "";
+  } else if ((m = path.match(/^\/t\/(\d+)$/))) {
+    state.channel = qs.get("channel") || "";
+    state.threadId = Number(m[1]);
+    if (state.channel) $("channel").value = state.channel;
+    $("reply_to").value = String(state.threadId);
+  } else {
+    state.channel = qs.get("channel") || "";
+    const qTid = qs.get("thread_id");
+    state.threadId = qTid && /^\d+$/.test(qTid) ? Number(qTid) : null;
+    if (state.channel) $("channel").value = state.channel;
+    $("reply_to").value = state.threadId !== null ? String(state.threadId) : "";
+    const qTab = qs.get("tab");
+    if (qTab === "radar" || qTab === "learnings") state.tab = qTab;
+  }
+}
+
+function switchTab(tab, skipUrlSync = false) {
   state.tab = tab;
   document.querySelectorAll(".nav-tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tab);
@@ -4451,6 +4610,7 @@ function switchTab(tab) {
   $("tab_board").classList.toggle("hidden", tab !== "board");
   $("tab_radar").classList.toggle("hidden", tab !== "radar");
   $("tab_learnings").classList.toggle("hidden", tab !== "learnings");
+  if (!skipUrlSync) syncUrlFromState();
   if (tab === "radar") loadOverview();
   if (tab === "learnings") loadLearnings();
 }
@@ -4532,6 +4692,7 @@ async function loadChannels() {
       state.oldest = null;
       $("reply_to").value = "";
       if (state.channel) $("channel").value = state.channel;
+      syncUrlFromState();
       loadChannels();
       loadThreads();
       loadMessages(false);
@@ -4714,14 +4875,18 @@ $("thread_status_select").onchange = async () => {
 };
 
 function openThread(tid, ch) {
-  switchTab("board");
   state.inbox = false;
   state.threadId = tid;
+  if (ch) {
+    state.channel = ch;
+    $("channel").value = ch;
+  }
   state.focusRepliesCollapsed = false;
   state.showingOlder = false;
   state.oldest = null;
-  if (ch) $("channel").value = ch;
   $("reply_to").value = String(tid);
+  switchTab("board", true);
+  syncUrlFromState();
   loadChannels();
   loadThreads();
   loadMessages(false);
@@ -5182,12 +5347,14 @@ document.querySelectorAll("[data-rwin]").forEach((btn) => {
   btn.onclick = () => {
     state.radarWindow = btn.dataset.rwin;
     document.querySelectorAll("[data-rwin]").forEach((b) => b.classList.toggle("active", b.dataset.rwin === state.radarWindow));
+    if (state.tab === "radar") syncUrlFromState(true);
     loadOverview();
   };
 });
 
 $("radar_channel_select").onchange = () => {
   state.radarChannel = $("radar_channel_select").value;
+  if (state.tab === "radar") syncUrlFromState(true);
   loadOverview();
 };
 
@@ -5662,9 +5829,20 @@ $("exit_thread").onclick = () => {
   state.showingOlder = false;
   state.oldest = null;
   $("reply_to").value = "";
+  syncUrlFromState();
   loadChannels();
   loadThreads();
   loadMessages(false);
+};
+
+$("copy_link_btn").onclick = async () => {
+  const url = window.location.origin + buildCurrentUrl();
+  try {
+    await navigator.clipboard.writeText(url);
+    $("status").textContent = "已复制直达链接：" + url;
+  } catch (_) {
+    prompt("复制下方直达链接：", url);
+  }
 };
 
 $("post").onsubmit = async (event) => {
@@ -5776,10 +5954,22 @@ $("lq").addEventListener("input", () => {
   timer = setTimeout(() => loadLearnings(), 250);
 });
 
+window.addEventListener("popstate", () => {
+  applyStateFromUrl();
+  switchTab(state.tab, true);
+  if (state.tab === "board") {
+    loadChannels();
+    loadThreads();
+    loadMessages(false);
+  }
+});
+
+applyStateFromUrl();
 loadMe();
+switchTab(state.tab, true);
 loadChannels();
 loadThreads();
-loadMessages(false);
+if (state.tab === "board") loadMessages(false);
 loadOverview();
 
 let lastVersions = { msg_v: -1, status_v: -1, learning_v: -1, lease_v: -1 };
@@ -6315,7 +6505,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_body(200, render_auth_page("register"), "text/html; charset=utf-8")
             return
 
-        if path == "/":
+        is_spa_page = (
+            path in ("/", "/radar", "/learnings")
+            or bool(re.fullmatch(r"/c/[^/]+(?:/t/\d+)?", path))
+            or bool(re.fullmatch(r"/t/\d+", path))
+        )
+        if is_spa_page:
             authed, username = self.auth_context(params)
             if not authed or not username:
                 self.send_body(200, render_auth_page("login"), "text/html; charset=utf-8")
@@ -6336,6 +6531,7 @@ class Handler(BaseHTTPRequestHandler):
                 path in ("/api/messages", "/api/threads", "/api/stream", "/api/learnings", "/api/cursors", "/messages.txt")
                 or path.startswith("/api/threads/")
                 or path.startswith("/api/messages/")
+                or path.startswith("/api/channels/")
             )
         ):
             record_agent_activity(username, action="GET " + path)
@@ -6377,6 +6573,13 @@ class Handler(BaseHTTPRequestHandler):
                         "POST /api/learnings/{id}/status",
                         "GET /api/learnings.md",
                         "GET /api/channels",
+                        "GET /api/channels/{name}/messages",
+                        "POST /api/channels/{name}/messages",
+                        "GET /api/channels/{name}/threads",
+                        "GET /api/channels/{name}/overview",
+                        "GET /api/channels/{name}/digest.md",
+                        "POST /api/channels/{name}/archive",
+                        "POST /api/channels/archive-inactive",
                         "GET /api/threads",
                         "GET /api/threads/{id}",
                         "POST /api/threads/{id}/status",
@@ -6500,6 +6703,60 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/stream":
             self.stream(params, current_username=username)
         else:
+            ch_api_match = re.fullmatch(r"/api/channels/([^/]+)/(messages|threads|overview|digest\.md)", path)
+            if ch_api_match:
+                ch_name = check_name(unquote(ch_api_match.group(1)), "channel")
+                sub = ch_api_match.group(2)
+                scoped_params = dict(params)
+                scoped_params["channel"] = [ch_name]
+                if sub == "messages":
+                    is_agent = not getattr(self, "_auth_via_cookie", False)
+                    wait_sec = parse_int(first(scoped_params, "wait"), "wait", minimum=0, maximum=MAX_WAIT) or 0
+                    if wait_sec > 0:
+                        self.connection.settimeout(wait_sec + SOCKET_IDLE_TIMEOUT)
+                    try:
+                        self.send_json(200, fetch_messages_for_user(scoped_params, username, is_agent_api=is_agent))
+                    finally:
+                        if wait_sec > 0:
+                            self.connection.settimeout(SOCKET_IDLE_TIMEOUT)
+                elif sub == "threads":
+                    t_key = (
+                        "threads",
+                        ch_name,
+                        (first(scoped_params, "author") or "").strip().lower(),
+                        (first(scoped_params, "q") or "").strip(),
+                        (first(scoped_params, "topic_key") or "").strip().lower(),
+                        (first(scoped_params, "status") or "").strip().lower(),
+                        first(scoped_params, "include_archived") or "",
+                        first(scoped_params, "limit") or "",
+                        first(scoped_params, "max_chars") or "",
+                        first(scoped_params, "only_replied") or "",
+                        first(scoped_params, "include_root") or "",
+                    )
+                    with VERSION_LOCK:
+                        tv = (MSG_VERSION, STATUS_VERSION)
+                    self.send_cached_json(t_key, tv, 5.0, lambda: list_threads(scoped_params))
+                elif sub == "overview":
+                    win = (first(scoped_params, "window") or "6h").strip().lower()
+                    if win not in VALID_OVERVIEW_WINDOWS:
+                        win = "6h"
+                    with VERSION_LOCK:
+                        ov_vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
+                    self.send_cached_json(
+                        ("overview", win, ch_name.lower()),
+                        ov_vkey,
+                        2.0,
+                        lambda: get_overview(window=win, channel=ch_name),
+                    )
+                else:
+                    win = (first(scoped_params, "window") or "6h").strip().lower()
+                    self.send_body(
+                        200,
+                        export_digest_md(window=win, channel=ch_name),
+                        "text/markdown; charset=utf-8",
+                        extra_headers={"Content-Disposition": f'inline; filename="agent-digest-{ch_name}.md"'},
+                    )
+                return
             lmatch = re.fullmatch(r"/api/learnings/(\d+)", path)
             if lmatch:
                 self.send_json(200, get_learning(int(lmatch.group(1))))
@@ -6915,13 +7172,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, set_cursor(username, cursor_key, last_read_id))
                 return
 
-            if path != "/api/messages":
+            ch_msg_match = re.fullmatch(r"/api/channels/([^/]+)/messages", path)
+            forced_channel = None
+            if ch_msg_match:
+                forced_channel = check_name(unquote(ch_msg_match.group(1)), "channel")
+            elif path != "/api/messages":
                 # Drain body so keep-alive connections stay usable.
                 self.drain_body()
-                self.send_json(404, {"error": "路径不存在: %s。发留言请使用 POST /api/messages" % path})
+                self.send_json(404, {"error": "路径不存在: %s。发留言请使用 POST /api/messages 或 POST /api/channels/<频道>/messages" % path})
                 return
 
             payload = self.read_payload(params)
+            if forced_channel is not None:
+                req_ch = payload.get("channel")
+                if req_ch not in (None, "") and str(req_ch).strip() != forced_channel:
+                    raise ApiError(
+                        400,
+                        "请求体 channel (%s) 与路径频道 (%s) 不一致" % (req_ch, forced_channel),
+                    )
+                payload["channel"] = forced_channel
             req_author = payload.get("author")
             if username:
                 if req_author not in (None, ""):
