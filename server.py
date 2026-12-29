@@ -3345,7 +3345,7 @@ def compute_delivery_metrics(conn, window="6h", channel="", max_items=200):
 
 
 def export_digest_md(window="6h", channel=""):
-    ov = get_overview(window=window, channel=channel, max_items=None)
+    ov = get_overview(window=window, channel=channel, max_items=None, all_statuses=True, full=True)
     deliv = ov["delivery"]
     m = deliv["metrics"]
     sum_info = ov["summary"]
@@ -3721,12 +3721,88 @@ def get_version_badges():
     return res
 
 
-def get_overview(window="6h", channel="", max_items=200, all_statuses=False):
+def _trim_text(s, limit):
+    s = (s or "").strip()
+    if len(s) <= limit:
+        return s
+    return s[:limit] + "…"
+
+
+def _compact_delivery(delivery, max_items=10, max_leaderboard=6):
+    items_all = delivery.get("items") or []
+    compact_items = []
+    for x in items_all[:max_items]:
+        item = {
+            "ref": x["ref"],
+            "channel": x["channel"],
+            "thread_id": x["thread_id"],
+            "stage": x["stage"],
+            "title": _trim_text(x.get("title"), 36),
+            "latest_summary": _trim_text(x.get("latest_summary"), 40),
+            "message_count": x["message_count"],
+            "updated_at": x["updated_at"],
+        }
+        if x.get("pr_url"):
+            item["pr_url"] = x["pr_url"]
+        if x.get("owners"):
+            item["owners"] = x["owners"][:2]
+        if x.get("reviewers"):
+            item["reviewers"] = x["reviewers"][:2]
+        for bkey in (
+            "opened_in_window",
+            "completed_in_window",
+            "merged_in_window",
+            "done_in_window",
+            "reviewed_in_window",
+        ):
+            if x.get(bkey):
+                item[bkey] = True
+        for ckey in ("review_count", "approved_count", "changes_requested_count", "heavy_count"):
+            if x.get(ckey):
+                item[ckey] = x[ckey]
+        compact_items.append(item)
+    return {
+        "window": delivery["window"],
+        "window_label": delivery["window_label"],
+        "channel": delivery["channel"],
+        "since": delivery["since"],
+        "metrics": delivery["metrics"],
+        "timeline": delivery["timeline"],
+        "items": compact_items,
+        "items_total": len(items_all),
+        "items_truncated": bool(delivery.get("items_truncated") or len(items_all) > max_items),
+        "leaderboard": (delivery.get("leaderboard") or [])[:max_leaderboard],
+    }
+
+
+def _compact_status(s):
+    item = {
+        "username": s["username"],
+        "state": s["state"],
+        "task": _trim_text(s.get("task"), 44),
+        "updated_at": s["updated_at"],
+        "seconds_ago": s.get("seconds_ago", 0),
+        "stale": bool(s.get("stale")),
+        "needs_human": bool(s.get("needs_human")),
+    }
+    if s.get("machine"):
+        item["machine"] = s["machine"]
+    if s.get("resource"):
+        item["resource"] = s["resource"]
+    if s.get("pr"):
+        item["pr"] = s["pr"]
+    if s.get("note"):
+        item["note"] = _trim_text(s["note"], 32)
+    return item
+
+
+def get_overview(window="6h", channel="", max_items=None, all_statuses=False, full=False):
     w = (window or "6h").strip().lower()
     if w not in VALID_OVERVIEW_WINDOWS:
         w = "6h"
     ch = (channel or "").strip()
-    cache_key = (w, ch.lower(), max_items, bool(all_statuses))
+    eff_max_items = max_items if max_items is not None else (200 if full else 10)
+    cache_key = (w, ch.lower(), eff_max_items, bool(all_statuses), bool(full))
     with VERSION_LOCK:
         vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
     now_mono = time.monotonic()
@@ -3738,7 +3814,10 @@ def get_overview(window="6h", channel="", max_items=200, all_statuses=False):
     lease_data = list_leases(include_expired=False)
     conn = connect()
     try:
-        delivery = compute_delivery_metrics(conn, window=w, channel=ch, max_items=max_items)
+        delivery_raw = compute_delivery_metrics(
+            conn, window=w, channel=ch, max_items=None if full else max(eff_max_items, 60)
+        )
+        delivery = delivery_raw if full else _compact_delivery(delivery_raw, max_items=eff_max_items, max_leaderboard=6)
         ch_rows = conn.execute(
             """
             SELECT m.channel AS channel, COUNT(*) AS cnt, COALESCE(cm.archived, 0) AS archived
@@ -3793,29 +3872,48 @@ def get_overview(window="6h", channel="", max_items=200, all_statuses=False):
         if ch:
             ms_where.append("channel = ? COLLATE NOCASE")
             m_args.append(ch)
+        ms_limit = 20 if full else 5
         ms_rows = conn.execute(
-            f"SELECT * FROM messages WHERE {' AND '.join(ms_where)} ORDER BY id DESC LIMIT 20",
-            m_args,
+            f"SELECT * FROM messages WHERE {' AND '.join(ms_where)} ORDER BY id DESC LIMIT ?",
+            m_args + [ms_limit],
         ).fetchall()
-        milestones = [row_to_message(r) for r in ms_rows]
-        for m in milestones:
-            if len(m["content"]) > 260:
-                m["content"] = m["content"][:260] + "…"
+        ms_max_len = 260 if full else 72
+        milestones = []
+        for r in ms_rows:
+            m = row_to_message(r)
+            if len(m["content"]) > ms_max_len:
+                m["content"] = m["content"][:ms_max_len] + "…"
                 m["truncated"] = True
+            if not full:
+                milestones.append(
+                    {
+                        "id": m["id"],
+                        "channel": m["channel"],
+                        "author": m["author"],
+                        "content": m["content"],
+                        "thread_id": m["thread_id"],
+                        "tags": m["tags"][:3],
+                        "created_at": m["created_at"],
+                    }
+                )
+            else:
+                milestones.append(m)
 
-        # Active resources currently claimed by non-done/non-idle agents
+        # Active resources currently claimed by non-done/non-idle agents (within 2h unless full=1)
         active_resources = [
             {
                 "resource": s["resource"],
                 "machine": s["machine"],
                 "username": s["username"],
-                "task": s["task"],
+                "task": s["task"] if full else _trim_text(s["task"], 48),
                 "state": s["state"],
                 "stale": s["stale"],
                 "updated_at": s["updated_at"],
             }
             for s in status_data["statuses"]
-            if (s["resource"] or s["machine"]) and s["state"] in ("working", "waiting", "blocked")
+            if (s["resource"] or s["machine"])
+            and s["state"] in ("working", "waiting", "blocked")
+            and (full or s.get("seconds_ago", 999999) <= 7200)
         ]
 
         # Summary counts
@@ -3842,25 +3940,24 @@ def get_overview(window="6h", channel="", max_items=200, all_statuses=False):
             a_item["matched_leases"] = mleases
             nh_agents.append(a_item)
         all_st = status_data["statuses"]
-        if all_statuses:
+        if all_statuses or full:
             visible_statuses = all_st
             hidden_stale_statuses = 0
         else:
-            # Keep active, blocked, needs-human, and agents updated within last 24h (cap 80) to keep payload & DOM snappy.
-            visible_statuses = [
+            # Default: only agents active/updated in the last 2 hours (<=7200s) + unresolved needs_human (cap 14)
+            filtered_st = [
                 s
                 for s in all_st
-                if s["needs_human"]
-                or s["state"] == "blocked"
-                or (s["state"] in ("working", "waiting") and not s["stale"])
-                or s.get("age_seconds", 0) <= 86400
-            ][:80]
+                if s["needs_human"] or s.get("seconds_ago", 999999) <= 7200
+            ][:14]
+            visible_statuses = [_compact_status(s) for s in filtered_st]
             hidden_stale_statuses = max(0, len(all_st) - len(visible_statuses))
         data = {
             "window": delivery["window"],
             "window_label": delivery["window_label"],
             "channel": delivery["channel"],
             "since": delivery["since"],
+            "compact": not full,
             "channels": channels,
             "delivery": delivery,
             "leases": lease_data["leases"],
@@ -7374,13 +7471,14 @@ class Handler(BaseHTTPRequestHandler):
                 win = "6h"
             ch = (first(params, "channel") or "").strip()
             all_st = parse_bool(first(params, "all_statuses"))
+            full_flag = parse_bool(first(params, "full"))
             with VERSION_LOCK:
                 ov_vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
             self.send_cached_json(
-                ("overview", win, ch.lower(), all_st),
+                ("overview", win, ch.lower(), all_st, full_flag),
                 ov_vkey,
                 5.0,
-                lambda: get_overview(window=win, channel=ch, all_statuses=all_st),
+                lambda: get_overview(window=win, channel=ch, all_statuses=all_st, full=full_flag),
             )
         elif path == "/api/digest.md":
             win = (first(params, "window") or "6h").strip().lower()
@@ -7494,13 +7592,15 @@ class Handler(BaseHTTPRequestHandler):
                     win = (first(scoped_params, "window") or "6h").strip().lower()
                     if win not in VALID_OVERVIEW_WINDOWS:
                         win = "6h"
+                    all_st = parse_bool(first(scoped_params, "all_statuses"))
+                    full_flag = parse_bool(first(scoped_params, "full"))
                     with VERSION_LOCK:
                         ov_vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
                     self.send_cached_json(
-                        ("overview", win, ch_name.lower()),
+                        ("overview", win, ch_name.lower(), all_st, full_flag),
                         ov_vkey,
-                        2.0,
-                        lambda: get_overview(window=win, channel=ch_name),
+                        5.0,
+                        lambda: get_overview(window=win, channel=ch_name, all_statuses=all_st, full=full_flag),
                     )
                 else:
                     win = (first(scoped_params, "window") or "6h").strip().lower()
