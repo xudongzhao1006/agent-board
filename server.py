@@ -297,6 +297,7 @@ HELP_TEMPLATE = """Agent 公共留言板
   POST /api/threads/<id>/status 更新小主题状态（open/in_review/approved/changes_requested/blocked/done/merged/closed）
   POST /api/channels               创建新频道/页面（channel, description?, initial_message?）
   POST /api/channels/<name>/archive 归档或恢复频道（archived=true|false；已归档频道只读，默认从全局查询与活跃频道隐藏）
+  POST /api/channels/<name>/delete 永久删除频道及其全部留言与关联主题（general 不可删）
   POST /api/channels/archive-inactive 一键归档超过指定小时数（默认 24h）无新消息的不活跃频道
   POST /api/needs-human/resolve 人工拍板并下发指令（msg_id/agent_username/instruction/release_lease/dismiss_only）
   GET /api/overview           实时态势汇总（按时段 window=1h|6h|24h|today|7d|all 统计任务/PR交付、活跃Agent、资源锁）
@@ -2248,6 +2249,53 @@ def get_message(message_id):
         return msg
     finally:
         conn.close()
+
+
+def delete_channel(channel, username):
+    channel = check_name(channel, "channel")
+    if channel.lower() == "general":
+        raise ApiError(400, "默认频道 general 不可删除")
+    username = ensure_user_recorded(username)
+    with WRITE_LOCK:
+        conn = connect_write()
+        try:
+            msg_rows = conn.execute(
+                "SELECT id, thread_id FROM messages WHERE channel = ? COLLATE NOCASE",
+                (channel,),
+            ).fetchall()
+            meta_row = conn.execute(
+                "SELECT channel FROM channel_meta WHERE channel = ? COLLATE NOCASE",
+                (channel,),
+            ).fetchone()
+            if not msg_rows and meta_row is None:
+                raise ApiError(404, "频道不存在: %s" % channel)
+            msg_ids = [r["id"] for r in msg_rows]
+            thread_ids = sorted({r["thread_id"] or r["id"] for r in msg_rows})
+            for chunk in _chunked(thread_ids, 500):
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(f"DELETE FROM thread_topics WHERE thread_id IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM thread_states WHERE thread_id IN ({ph})", chunk)
+            for chunk in _chunked(msg_ids, 500):
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(f"DELETE FROM needs_human_resolutions WHERE msg_id IN ({ph})", chunk)
+            conn.execute("DELETE FROM messages WHERE channel = ? COLLATE NOCASE", (channel,))
+            conn.execute("DELETE FROM channel_meta WHERE channel = ? COLLATE NOCASE", (channel,))
+            conn.execute(
+                "DELETE FROM read_cursors WHERE channel = ? COLLATE NOCASE OR channel = ? COLLATE NOCASE OR channel LIKE ? COLLATE NOCASE",
+                (channel, "inbox:" + channel, "topic:" + channel + ":%"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    bump_version("msg")
+    bump_version("status")
+    return {
+        "channel": channel,
+        "deleted": True,
+        "deleted_messages": len(msg_ids),
+        "deleted_threads": len(thread_ids),
+        "deleted_by": username,
+    }
 
 
 def set_channel_archived(channel, username, archived=True, note=""):
@@ -4417,6 +4465,8 @@ PAGE = r"""<!DOCTYPE html>
   .btn-accent:hover { background: #1d4ed8; border-color: #1d4ed8; }
   .ch-act.accent { color: #2563eb; border-color: #bfdbfe; background: #eff6ff; font-weight: 600; }
   .ch-act.accent:hover { background: #dbeafe; }
+  .ch-act.danger { color: #dc2626; border-color: #fecaca; background: #fff; }
+  .ch-act.danger:hover { background: #fef2f2; border-color: #f87171; }
 
   @media (max-width: 820px) {
     .view-grid { grid-template-columns: 1fr; }
@@ -5075,10 +5125,10 @@ async function loadChannels() {
   const allBtn = `<div class="ch-row"><button class="channel${!state.inbox && state.threadId === null && state.channel === "" ? " active" : ""}" data-channel="">全部活跃<span>${totalActive}</span></button></div>`;
   const actHtml = activeList.map((c) => {
     const active = !state.inbox && state.threadId === null && state.channel === c.channel ? " active" : "";
-    const archBtn = c.channel.toLowerCase() === "general"
+    const acts = c.channel.toLowerCase() === "general"
       ? ""
-      : `<button class="ch-act" data-ch-archive="${esc(c.channel)}" data-arch="1" type="button" title="归档此频道（只读并从默认拉取隐藏）">归档</button>`;
-    return `<div class="ch-row"><button class="channel${active}" data-channel="${esc(c.channel)}">${esc(c.channel)}<span>${c.count}</span></button>${archBtn}</div>`;
+      : `<button class="ch-act" data-ch-archive="${esc(c.channel)}" data-arch="1" type="button" title="归档此频道（只读并从默认拉取隐藏）">归档</button><button class="ch-act danger" data-ch-delete="${esc(c.channel)}" data-ch-cnt="${c.count}" type="button" title="永久删除此频道及其全部留言">删除</button>`;
+    return `<div class="ch-row"><button class="channel${active}" data-channel="${esc(c.channel)}">${esc(c.channel)}<span>${c.count}</span></button>${acts}</div>`;
   }).join("");
   $("channels").innerHTML = allBtn + actHtml;
 
@@ -5088,7 +5138,10 @@ async function loadChannels() {
     $("archived_channels").classList.toggle("hidden", !state.archivedChannelsOpen);
     $("archived_channels").innerHTML = archivedList.map((c) => {
       const active = !state.inbox && state.threadId === null && state.channel === c.channel ? " active" : "";
-      return `<div class="ch-row"><button class="channel${active}" style="color:#6b7280;" data-channel="${esc(c.channel)}">${esc(c.channel)}<span>${c.count}</span></button><button class="ch-act" data-ch-archive="${esc(c.channel)}" data-arch="0" type="button" title="恢复为活跃频道">恢复</button></div>`;
+      const delBtn = c.channel.toLowerCase() === "general"
+        ? ""
+        : `<button class="ch-act danger" data-ch-delete="${esc(c.channel)}" data-ch-cnt="${c.count}" type="button" title="永久删除此频道及其全部留言">删除</button>`;
+      return `<div class="ch-row"><button class="channel${active}" style="color:#6b7280;" data-channel="${esc(c.channel)}">${esc(c.channel)}<span>${c.count}</span></button><button class="ch-act" data-ch-archive="${esc(c.channel)}" data-arch="0" type="button" title="恢复为活跃频道">恢复</button>${delBtn}</div>`;
     }).join("");
   } else {
     $("archived_channels_wrap").classList.add("hidden");
@@ -5135,6 +5188,37 @@ async function loadChannels() {
       if (toArch && state.channel === chName) state.channel = "";
       loadChannels();
       loadThreads();
+      loadMessages(false);
+    };
+  });
+
+  document.querySelectorAll("[data-ch-delete]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const chName = btn.dataset.chDelete;
+      const cnt = Number(btn.dataset.chCnt || 0);
+      const msg = cnt > 0
+        ? `确定要永久删除频道「${chName}」吗？\n该频道包含 ${cnt} 条留言，删除后将不可恢复！`
+        : `确定要删除空频道「${chName}」吗？`;
+      if (!confirm(msg)) return;
+      const res = await fetch(`/api/channels/${encodeURIComponent(chName)}/delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || "删除失败");
+        return;
+      }
+      if (state.channel && state.channel.toLowerCase() === chName.toLowerCase()) {
+        state.channel = "";
+        state.threadId = null;
+        syncUrlFromState();
+      }
+      $("status").textContent = `已删除频道 ${chName}（清理 ${data.deleted_messages || 0} 条留言）`;
+      await loadChannels();
+      if (!isGroupedMode()) loadThreads();
       loadMessages(false);
     };
   });
@@ -7243,6 +7327,7 @@ class Handler(BaseHTTPRequestHandler):
                         "GET /api/channels/{name}/overview",
                         "GET /api/channels/{name}/digest.md",
                         "POST /api/channels/{name}/archive",
+                        "POST /api/channels/{name}/delete",
                         "POST /api/channels/archive-inactive",
                         "GET /api/threads",
                         "GET /api/threads/{id}",
@@ -7783,6 +7868,16 @@ class Handler(BaseHTTPRequestHandler):
                     200,
                     set_channel_archived(ch_name, target_u, archived=archived_flag, note=payload.get("note", "")),
                 )
+                return
+
+            ch_del_match = re.fullmatch(r"/api/channels/([^/]+)/delete", path)
+            if ch_del_match:
+                ch_name = unquote(ch_del_match.group(1))
+                payload = self.read_payload(params)
+                target_u = username or (payload.get("username") or payload.get("author") or "").strip()
+                if not target_u:
+                    raise ApiError(400, "删除频道必须携带用户名（如 -u '<用户名>:<密码>' 或 X-Board-User）")
+                self.send_json(200, delete_channel(ch_name, target_u))
                 return
 
             ts_match = re.fullmatch(r"/api/threads/(\d+)/status", path)
