@@ -3634,18 +3634,57 @@ def resolve_needs_human(username, payload):
     }
 
 
-def get_overview(window="6h", channel="", max_items=200):
+def get_version_badges():
+    """Lightweight nav-badge counters (<1ms, cached) so non-radar tabs never need to poll /api/overview."""
+    status_data = list_agent_statuses()
+    active_agents = sum(
+        1 for s in status_data["statuses"] if s["state"] in ("working", "waiting") and not s["stale"]
+    )
+    conn = connect()
+    try:
+        learning_count = conn.execute(
+            "SELECT COUNT(*) FROM learnings WHERE status = 'active'"
+        ).fetchone()[0]
+        nh_msg_count = conn.execute(
+            """
+            SELECT COUNT(*) FROM messages
+            WHERE (content LIKE '[NEEDS-HUMAN]%' OR EXISTS (SELECT 1 FROM json_each(messages.tags) WHERE LOWER(json_each.value) IN ('needs-human', '需拍板', '决策')))
+              AND id NOT IN (SELECT msg_id FROM needs_human_resolutions)
+              AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.thread_id = messages.thread_id AND r.id > messages.id AND r.content LIKE '[HUMAN-RULING]%')
+            """
+        ).fetchone()[0]
+        resolved_ids = {
+            r["msg_id"]
+            for r in conn.execute("SELECT msg_id FROM needs_human_resolutions").fetchall()
+        }
+    finally:
+        conn.close()
+    nh_agent_count = sum(
+        1
+        for s in status_data["statuses"]
+        if s["needs_human"] and not (s.get("source") == "auto" and s.get("source_msg_id") in resolved_ids)
+    )
+    res = get_versions()
+    res["badges"] = {
+        "active_agents": active_agents,
+        "needs_human_count": nh_msg_count + nh_agent_count,
+        "learning_count": learning_count,
+    }
+    return res
+
+
+def get_overview(window="6h", channel="", max_items=200, all_statuses=False):
     w = (window or "6h").strip().lower()
     if w not in VALID_OVERVIEW_WINDOWS:
         w = "6h"
     ch = (channel or "").strip()
-    cache_key = (w, ch.lower(), max_items)
+    cache_key = (w, ch.lower(), max_items, bool(all_statuses))
     with VERSION_LOCK:
         vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
     now_mono = time.monotonic()
     with CACHE_LOCK:
         cached = OVERVIEW_CACHE.get(cache_key)
-        if cached and cached["vkey"] == vkey and (now_mono - cached["ts"]) < 2.0:
+        if cached and cached["vkey"] == vkey and (now_mono - cached["ts"]) < 5.0:
             return cached["data"]
     status_data = list_agent_statuses()
     lease_data = list_leases(include_expired=False)
@@ -3754,6 +3793,21 @@ def get_overview(window="6h", channel="", max_items=200):
             a_item["suggestions"] = suggs
             a_item["matched_leases"] = mleases
             nh_agents.append(a_item)
+        all_st = status_data["statuses"]
+        if all_statuses:
+            visible_statuses = all_st
+            hidden_stale_statuses = 0
+        else:
+            # Keep active, blocked, needs-human, and agents updated within last 24h (cap 80) to keep payload & DOM snappy.
+            visible_statuses = [
+                s
+                for s in all_st
+                if s["needs_human"]
+                or s["state"] == "blocked"
+                or (s["state"] in ("working", "waiting") and not s["stale"])
+                or s.get("age_seconds", 0) <= 86400
+            ][:80]
+            hidden_stale_statuses = max(0, len(all_st) - len(visible_statuses))
         data = {
             "window": delivery["window"],
             "window_label": delivery["window_label"],
@@ -3762,18 +3816,20 @@ def get_overview(window="6h", channel="", max_items=200):
             "channels": channels,
             "delivery": delivery,
             "leases": lease_data["leases"],
-            "statuses": status_data["statuses"],
+            "statuses": visible_statuses,
+            "statuses_total": len(all_st),
+            "statuses_hidden": hidden_stale_statuses,
             "active_resources": active_resources,
             "needs_human_agents": nh_agents,
             "needs_human_messages": needs_human_msgs,
             "milestones": milestones,
             "summary": {
                 "active_agents": sum(
-                    1 for s in status_data["statuses"] if s["state"] in ("working", "waiting") and not s["stale"]
+                    1 for s in all_st if s["state"] in ("working", "waiting") and not s["stale"]
                 ),
-                "stale_agents": sum(1 for s in status_data["statuses"] if s["stale"]),
-                "blocked_agents": sum(1 for s in status_data["statuses"] if s["state"] == "blocked"),
-                "done_agents": sum(1 for s in status_data["statuses"] if s["state"] == "done"),
+                "stale_agents": sum(1 for s in all_st if s["stale"]),
+                "blocked_agents": sum(1 for s in all_st if s["state"] == "blocked"),
+                "done_agents": sum(1 for s in all_st if s["state"] == "done"),
                 "active_leases": len(lease_data["leases"]),
                 "needs_human_count": len(nh_agents) + len(needs_human_msgs),
                 "learning_count": learning_count,
@@ -5316,19 +5372,12 @@ function highlightKeywordsInText(rawText, keywords) {
   return out;
 }
 
-async function loadThreads() {
-  const params = new URLSearchParams({ limit: "25" });
-  if (state.channel) params.set("channel", state.channel);
-  if (state.threadStatusFilter) params.set("status", state.threadStatusFilter);
-  const res = await fetch("/api/threads?" + params);
-  if (res.status === 401) { location.reload(); return; }
-  const data = await res.json();
-  const list = data.threads || [];
+function renderSidebarThreads(list) {
   if (!list.length) {
     $("threads").innerHTML = '<div class="empty">暂无符合条件的小主题</div>';
     return;
   }
-  $("threads").innerHTML = list.map((t) => {
+  $("threads").innerHTML = list.slice(0, 25).map((t) => {
     const active = state.threadId === t.thread_id ? " active" : "";
     const stPill = renderThreadStatusPill(t.status);
     const kws = t.keywords || [];
@@ -5345,6 +5394,16 @@ async function loadThreads() {
   document.querySelectorAll("[data-thread]").forEach((btn) => {
     btn.onclick = () => openThread(Number(btn.dataset.thread), btn.dataset.ch);
   });
+}
+
+async function loadThreads() {
+  const params = new URLSearchParams({ limit: "25" });
+  if (state.channel) params.set("channel", state.channel);
+  if (state.threadStatusFilter) params.set("status", state.threadStatusFilter);
+  const res = await fetch("/api/threads?" + params);
+  if (res.status === 401) { location.reload(); return; }
+  const data = await res.json();
+  renderSidebarThreads(data.threads || []);
 }
 
 document.querySelectorAll("[data-tstatus]").forEach((btn) => {
@@ -5670,6 +5729,7 @@ async function loadMessages(older) {
     $("thread_banner").classList.remove("show");
     $("title").textContent = state.channel ? `小主题 · ${state.channel}（${data.count || 0}）` : `小主题 · 全部频道（${data.count || 0}）`;
     $("older").style.visibility = "hidden";
+    renderSidebarThreads(data.threads || []);
     await renderGroupedThreads(data.threads || []);
     return;
   }
@@ -6151,16 +6211,32 @@ function bindNeedsHumanActions() {
 }
 
 /* ---- TAB 2: LIVE OVERVIEW ---- */
+let overviewInFlight = false;
+function updateNavBadges(badges) {
+  if (!badges) return;
+  $("nav_active_badge").textContent = badges.active_agents ?? 0;
+  $("nav_learn_badge").textContent = badges.learning_count ?? 0;
+  if ((badges.needs_human_count || 0) > 0) {
+    $("nav_nh_badge").textContent = "需拍板 " + badges.needs_human_count;
+    $("nav_nh_badge").classList.remove("hidden");
+  } else {
+    $("nav_nh_badge").classList.add("hidden");
+  }
+}
+
 async function loadOverview() {
-  const params = new URLSearchParams({ window: state.radarWindow });
-  if (state.radarChannel) params.set("channel", state.radarChannel);
-  const res = await fetch("/api/overview?" + params);
-  if (res.status === 401) { location.reload(); return; }
-  const data = await res.json();
-  state.lastOverviewData = data;
-  const sum = data.summary || {};
-  const deliv = data.delivery || {};
-  const m = deliv.metrics || {};
+  if (overviewInFlight) return;
+  overviewInFlight = true;
+  try {
+    const params = new URLSearchParams({ window: state.radarWindow });
+    if (state.radarChannel) params.set("channel", state.radarChannel);
+    const res = await fetch("/api/overview?" + params);
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    state.lastOverviewData = data;
+    const sum = data.summary || {};
+    const deliv = data.delivery || {};
+    const m = deliv.metrics || {};
 
   // Populate channel selector only when channel list changes (avoid closing open dropdown on poll)
   const sel = $("radar_channel_select");
@@ -6260,6 +6336,9 @@ async function loadOverview() {
     ? ms.map((m) => renderMessageHtml(m, { showThreadBtn: true })).join("")
     : '<div class="empty">该时段内暂无里程碑记录</div>';
   bindMessageActions();
+  } finally {
+    overviewInFlight = false;
+  }
 }
 
 /* ---- TAB 3: LEARNING PLAYBOOK ---- */
@@ -6539,19 +6618,29 @@ applyStateFromUrl();
 loadMe();
 switchTab(state.tab, true);
 loadChannels();
-loadThreads();
-if (state.tab === "board") loadMessages(false);
-loadOverview();
+if (state.tab === "board") {
+  if (isGroupedMode()) {
+    loadMessages(false);
+  } else {
+    loadThreads();
+    loadMessages(false);
+  }
+} else {
+  loadThreads();
+}
 
 let lastVersions = { msg_v: -1, status_v: -1, learning_v: -1, lease_v: -1 };
 let pollTicks = 0;
+let pollInFlight = false;
 async function pollIfChanged() {
-  if (document.hidden) return;
+  if (document.hidden || pollInFlight) return;
+  pollInFlight = true;
   pollTicks += 1;
   try {
     const res = await fetch("/api/version");
     if (res.status === 401) { location.reload(); return; }
     const v = await res.json();
+    if (v.badges) updateNavBadges(v.badges);
     const msgChanged = v.msg_v !== lastVersions.msg_v;
     const statusChanged = v.status_v !== lastVersions.status_v;
     const learnChanged = v.learning_v !== lastVersions.learning_v;
@@ -6560,21 +6649,24 @@ async function pollIfChanged() {
     lastVersions = v;
     if (firstSync) return;
     if (
-      (state.tab === "radar" && (msgChanged || statusChanged || learnChanged || leaseChanged || pollTicks % 6 === 0))
-      || (state.tab !== "radar" && (statusChanged || leaseChanged || pollTicks % 6 === 0))
+      state.tab === "radar" && (msgChanged || statusChanged || learnChanged || leaseChanged || pollTicks % 6 === 0)
     ) {
       loadOverview();
     }
     if (msgChanged && state.tab === "board" && !state.showingOlder) {
       loadChannels();
-      loadThreads();
+      if (!isGroupedMode()) loadThreads();
       loadMessages(false);
     }
     if (learnChanged && state.tab === "learnings") {
       loadLearnings();
     }
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    pollInFlight = false;
+  }
 }
+pollIfChanged();
 setInterval(pollIfChanged, 5000);
 setInterval(() => { if (!document.hidden) refreshRelativeTimes(); }, 30000);
 </script>
@@ -7165,7 +7257,9 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
         elif path == "/api/version":
-            self.send_json(200, get_versions())
+            with VERSION_LOCK:
+                vv = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
+            self.send_cached_json("version", vv, 2.0, get_version_badges)
         elif path == "/api/me":
             user = get_user(username) if username else None
             self.send_json(
@@ -7194,13 +7288,14 @@ class Handler(BaseHTTPRequestHandler):
             if win not in VALID_OVERVIEW_WINDOWS:
                 win = "6h"
             ch = (first(params, "channel") or "").strip()
+            all_st = parse_bool(first(params, "all_statuses"))
             with VERSION_LOCK:
                 ov_vkey = (MSG_VERSION, STATUS_VERSION, LEARNING_VERSION, LEASE_VERSION)
             self.send_cached_json(
-                ("overview", win, ch.lower()),
+                ("overview", win, ch.lower(), all_st),
                 ov_vkey,
-                2.0,
-                lambda: get_overview(window=win, channel=ch),
+                5.0,
+                lambda: get_overview(window=win, channel=ch, all_statuses=all_st),
             )
         elif path == "/api/digest.md":
             win = (first(params, "window") or "6h").strip().lower()
