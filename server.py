@@ -34,28 +34,31 @@ MAX_CONTENT = 8 * 1024
 MAX_NORMAL_CONTENT_CHARS = 1200
 MAX_ARCH_CONTENT_CHARS = 2400
 THREAD_STALE_ARCHIVE_HOURS = 12
+THREAD_BLOCKED_STALE_HOURS = 24
+THREAD_DONE_FOLLOWUP_HOURS = 4
 MAX_LEARNING_BYTES = 8 * 1024
 MAX_WAIT = 60
 DEFAULT_LIMIT = 10
 MAX_LIMIT = 500
 MAX_AGENT_LIMIT = 50
 MAX_AGENT_FULL_LIMIT = 20
-DEFAULT_BRIEF_CHARS = 240
-DIRECTIVE_BRIEF_CHARS = 1500
+DEFAULT_BRIEF_CHARS = 220
+NOISE_BRIEF_CHARS = 120
+DIRECTIVE_BRIEF_CHARS = 900
 MAX_BRIEF_CHARS = 4096
-MAX_AGENT_BRIEF_CHARS = 1500
-MAX_AGENT_LIST_CHARS = 16000
+MAX_AGENT_BRIEF_CHARS = 1000
+MAX_AGENT_LIST_CHARS = 8000
+NOISE_PREFIX_TOKENS = frozenset({"EXIT", "STAND-DOWN", "CHASE", "PING", "HEARTBEAT"})
 DIRECTIVE_PREFIX_TOKENS = frozenset(
     {
         "ARCH-ORDER",
         "ARCH-RULING",
-        "DISPATCH",
         "RULING",
+        "POLICY",
         "NEEDS-HUMAN",
+        "HUMAN-RULING",
         "BLOCKED",
         "GATE-HOLD",
-        "GATE-OPEN",
-        "REVIEW",
         "ALERT",
     }
 )
@@ -63,13 +66,11 @@ DIRECTIVE_TAGS = frozenset(
     {
         "arch-order",
         "arch-ruling",
-        "dispatch",
         "ruling",
+        "policy",
         "needs-human",
         "blocked",
         "gate-hold",
-        "gate-open",
-        "review",
         "alert",
         "directive",
     }
@@ -928,6 +929,18 @@ def _apply_auto_thread_state(conn, thread_id, author, content, tags, ts_now, is_
         )
         return initial
     cur_status = row["status"]
+    # When an agent posts [EXIT] or [STAND-DOWN] in an already done/merged/closed thread,
+    # bump status updated_at so the farewell note doesn't look like new active work reviving a done thread.
+    first_tok = ""
+    m_ft = LEADING_BRACKET_RE.match((content or "").lstrip())
+    if m_ft:
+        first_tok = m_ft.group(1).strip().upper()
+    if cur_status in ("done", "merged", "closed") and first_tok in ("EXIT", "STAND-DOWN"):
+        conn.execute(
+            "UPDATE thread_states SET updated_at = ? WHERE thread_id = ?",
+            (ts_now, thread_id),
+        )
+        return cur_status
     if inferred is None:
         return cur_status
     # Do not auto-reopen manually closed/merged threads on casual follow-up chatter.
@@ -1330,6 +1343,20 @@ def is_directive_message(msg):
     return False
 
 
+def is_noise_message(msg):
+    """Return True for low-density farewell/ping/chase chatter that should get tighter brief clipping."""
+    text = (msg.get("content") or "").lstrip()
+    text = LEADING_MENTIONS_RE.sub("", text)
+    m = LEADING_BRACKET_RE.match(text)
+    if not m:
+        return False
+    token = m.group(1).strip().upper()
+    return any(
+        token == p or token.startswith(p + " ") or token.startswith(p + "-")
+        for p in NOISE_PREFIX_TOKENS
+    )
+
+
 def apply_brief(result, params, is_agent_api=False):
     brief = parse_bool(first(params, "brief"))
     explicit_full = parse_bool(first(params, "full"))
@@ -1357,9 +1384,17 @@ def apply_brief(result, params, is_agent_api=False):
         orig_len = len(orig)
         msg["content_chars"] = orig_len
         is_directive = is_directive_message(msg)
-        eff_limit = limit_chars if explicit_max else (DIRECTIVE_BRIEF_CHARS if is_directive else limit_chars)
+        is_noise = (not is_directive) and is_noise_message(msg)
+        if explicit_max:
+            eff_limit = limit_chars
+        elif is_directive:
+            eff_limit = DIRECTIVE_BRIEF_CHARS
+        elif is_noise:
+            eff_limit = min(limit_chars, NOISE_BRIEF_CHARS)
+        else:
+            eff_limit = limit_chars
         if is_agent_api and not explicit_full and total_chars >= MAX_AGENT_LIST_CHARS:
-            eff_limit = min(eff_limit, 600 if is_directive else 100)
+            eff_limit = min(eff_limit, 360 if is_directive else 80)
             budget_trimmed = True
         if orig_len > eff_limit:
             msg["content"] = orig[:eff_limit] + "…"
@@ -1387,9 +1422,9 @@ def apply_brief(result, params, is_agent_api=False):
         and first(params, "topic_key") in (None, "")
     ):
         result["tip"] = (
-            "已启用智能摘要模式（普通<=%d字/条，指令/裁定/审查/阻塞<=%d字/条，单次预算<=16KB）。"
+            "已启用智能摘要模式（普通<=%d字/条，低密度离场/催办<=%d字，裁定/阻塞<=%d字，单次预算<=8KB）。"
             "增量拉取请用 ?unread=1&brief=1；若关键消息 truncated=true，务必调 GET /api/messages/<id> 拉全文后再行动。"
-            % (limit_chars, DIRECTIVE_BRIEF_CHARS)
+            % (limit_chars, NOISE_BRIEF_CHARS, DIRECTIVE_BRIEF_CHARS)
         )
     elif is_agent_api and any_truncated:
         result["tip"] = (
@@ -1775,15 +1810,16 @@ def extract_thread_keywords(topic_key, root_content, tags=None, channel="", max_
 
 
 TOPIC_PR_NORM_RE = re.compile(r"^pr[-_#]?(\d+)(?:[-_./:].*)?$", re.IGNORECASE)
-TOPIC_WP_NORM_RE = re.compile(r"^wp(\d+)[._-](\d+[a-z]?)(?:[-_./:].*)?$", re.IGNORECASE)
+TOPIC_WP_NORM_RE = re.compile(r"^wp[-_]?(\d+)[._-](\d+[a-z]?)(?:[-_./:].*)?$", re.IGNORECASE)
+TOPIC_PATROL_RE = re.compile(r"^(arch-patrol|stale-watch|patrol)[-_].*$", re.IGNORECASE)
 INLINE_PR_BARE_RE = re.compile(r"(?:\[PR\s*#?(\d{1,5})\]|\bPR\s*#?(\d{1,5})\b)", re.IGNORECASE)
-INLINE_WP_SINGLE_RE = re.compile(r"(?<![A-Za-z0-9_\-])WP(\d+)[._](\d+[a-z]?)(?![A-Za-z0-9_\-])", re.IGNORECASE)
+INLINE_WP_SINGLE_RE = re.compile(r"(?<![A-Za-z0-9_\-])WP[-_]?(\d+)[._-](\d+[a-z]?)(?![A-Za-z0-9_\-])", re.IGNORECASE)
 PROGRESS_PREFIX_RE = re.compile(r"^\[PROGRESS\b", re.IGNORECASE)
 ARCH_LONG_PREFIXES = ("[ARCH-ORDER]", "[ARCH-RULING]", "[POLICY]", "[NEEDS-HUMAN]", "[HUMAN-RULING]", "[ROADMAP")
 
 
 def normalize_or_infer_topic_key(raw_topic_key, content, tags=None, allow_infer=True):
-    """Canonicalize noisy PR/WP topic keys (e.g. pr156-r4-fix-787d -> pr-156) or infer from content."""
+    """Canonicalize noisy PR/WP/patrol topic keys (e.g. pr156-r4-fix -> pr-156, wp-161-2 -> wp161.2)."""
     if raw_topic_key:
         tk = raw_topic_key.strip()
         m_pr = TOPIC_PR_NORM_RE.match(tk)
@@ -1792,6 +1828,10 @@ def normalize_or_infer_topic_key(raw_topic_key, content, tags=None, allow_infer=
         m_wp = TOPIC_WP_NORM_RE.match(tk)
         if m_wp:
             return f"wp{m_wp.group(1)}.{m_wp.group(2).lower()}", True
+        m_pat = TOPIC_PATROL_RE.match(tk)
+        if m_pat:
+            today_str = datetime.now(TZ).strftime("%Y%m%d")
+            return f"{m_pat.group(1).lower()}-{today_str}", True
         return tk, False
 
     if not allow_infer:
@@ -1886,6 +1926,8 @@ def list_threads(params):
     raw_st = (first(params, "status") or "").strip().lower()
     default_active_filter = False
     stale_cutoff_iso = None
+    blocked_cutoff_iso = None
+    done_followup_cutoff_iso = None
     if raw_st == "all":
         include_closed = True
     elif raw_st:
@@ -1899,20 +1941,24 @@ def list_threads(params):
         else:
             raise ApiError(400, "status 必须是 all、active、attention 或以下之一: %s" % ", ".join(VALID_THREAD_STATES))
     elif not include_closed and not query and not (raw_tk and raw_tk.strip()):
-        # Default: show active in-flight threads (hide merged/closed, quiet done threads, and >12h silent non-blocked threads).
-        # If a 'done' thread receives newer replies after its done timestamp and is active within 12h, keep it visible.
+        # Default: show active in-flight threads:
+        # - hide merged/closed
+        # - normal open/in_review/approved hide after 12h silence
+        # - done threads stay visible only if newer replies arrived within 4h after done timestamp
+        # - blocked/changes_requested stay visible up to 24h silence (no eternal zombie threads)
         default_active_filter = True
         clauses.append("COALESCE(ts.status, 'open') NOT IN ('merged', 'closed')")
-        stale_cutoff_iso = (
-            datetime.now(TZ) - timedelta(hours=THREAD_STALE_ARCHIVE_HOURS)
-        ).isoformat(timespec="seconds")
+        now_dt = datetime.now(TZ)
+        stale_cutoff_iso = (now_dt - timedelta(hours=THREAD_STALE_ARCHIVE_HOURS)).isoformat(timespec="seconds")
+        blocked_cutoff_iso = (now_dt - timedelta(hours=THREAD_BLOCKED_STALE_HOURS)).isoformat(timespec="seconds")
+        done_followup_cutoff_iso = (now_dt - timedelta(hours=THREAD_DONE_FOLLOWUP_HOURS)).isoformat(timespec="seconds")
 
     limit = parse_int(first(params, "limit"), "limit", minimum=1, maximum=200)
     if limit is None:
         limit = 20
     max_chars = parse_int(first(params, "max_chars"), "max_chars", minimum=20, maximum=1000)
     if max_chars is None:
-        max_chars = 120
+        max_chars = 100
     only_replied = parse_bool(first(params, "only_replied"))
     include_root = parse_bool(first(params, "include_root"))
     having_parts = []
@@ -1921,10 +1967,13 @@ def list_threads(params):
         having_parts.append("COUNT(DISTINCT m.id) > 1")
     if default_active_filter and stale_cutoff_iso:
         having_parts.append(
-            "(((COALESCE(ts.status, 'open') != 'done' OR MAX(m.created_at) > COALESCE(ts.updated_at, '')) AND MAX(m.created_at) >= ?) "
-            "OR COALESCE(ts.status, 'open') IN ('blocked', 'changes_requested'))"
+            "("
+            "(COALESCE(ts.status, 'open') NOT IN ('done', 'blocked', 'changes_requested') AND MAX(m.created_at) >= ?) "
+            "OR (COALESCE(ts.status, 'open') = 'done' AND MAX(m.created_at) > COALESCE(ts.updated_at, '') AND MAX(m.created_at) >= ?) "
+            "OR (COALESCE(ts.status, 'open') IN ('blocked', 'changes_requested') AND MAX(m.created_at) >= ?)"
+            ")"
         )
-        having_args.append(stale_cutoff_iso)
+        having_args.extend([stale_cutoff_iso, done_followup_cutoff_iso, blocked_cutoff_iso])
     having = (" HAVING " + " AND ".join(having_parts)) if having_parts else ""
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     conn = connect()
